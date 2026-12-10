@@ -10,6 +10,8 @@ If any entry in a request is malformed or protected, the whole request is refuse
 
 ## One-time setup
 
+The README has a [step-by-step walkthrough](README.md#setup) with the Azure CLI and GitHub CLI commands for everything in this section. What follows is the summary.
+
 **Azure**
 
 - Create an app registration (or user-assigned managed identity) for the workflow.
