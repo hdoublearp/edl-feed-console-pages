@@ -1,0 +1,142 @@
+name: EDL prune expired
+
+on:
+  schedule:
+    # Hourly: each run opens a short network window, so keep them infrequent.
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edl-prune
+  cancel-in-progress: false
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+  EDL_CONTAINER: ${{ vars.EDL_CONTAINER }}
+  EDL_BLOB_TEMP: ${{ vars.EDL_BLOB_TEMP }}
+  EDL_BLOB_PERM: ${{ vars.EDL_BLOB_PERM }}
+  EDL_BLOB_ISOLATION_INBOUND: ${{ vars.EDL_BLOB_ISOLATION_INBOUND }}
+  EDL_BLOB_ISOLATION_OUTBOUND: ${{ vars.EDL_BLOB_ISOLATION_OUTBOUND }}
+  EDL_LEDGER_CONTAINER: ${{ vars.EDL_LEDGER_CONTAINER }}
+  EDL_LEDGER_BLOB: ${{ vars.EDL_LEDGER_BLOB }}
+  EDL_NSP_PROFILE_ID: ${{ vars.EDL_NSP_PROFILE_ID }}
+  EDL_STORAGE_REGION: ${{ vars.EDL_STORAGE_REGION }}
+
+# GitHub-hosted by default; EDL_NSP_PROFILE_ID lets each run admit its own IP to the storage
+# perimeter for the duration of the job. Some hosted runners are never admitted, so a run gets
+# up to six attempts, each on a fresh runner; an attempt that could not reach storage has
+# written nothing. Set EDL_RUNNER_LABELS to a JSON list, e.g. ["self-hosted","edl"], to use a
+# runner inside the admitted address space instead.
+
+jobs:
+  prune:
+    if: vars.EDL_NSP_PROFILE_ID != '' || vars.EDL_RUNNER_LABELS != ''
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+
+  prune2:
+    needs: prune
+    if: needs.prune.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+
+  prune3:
+    needs: prune2
+    if: needs.prune2.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+
+  prune4:
+    needs: prune3
+    if: needs.prune3.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+
+  prune5:
+    needs: prune4
+    if: needs.prune4.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+
+  prune6:
+    needs: prune5
+    if: needs.prune5.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: prune
+          final: true

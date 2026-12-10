@@ -1,0 +1,145 @@
+name: EDL request
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+  EDL_CONTAINER: ${{ vars.EDL_CONTAINER }}
+  EDL_BLOB_TEMP: ${{ vars.EDL_BLOB_TEMP }}
+  EDL_BLOB_PERM: ${{ vars.EDL_BLOB_PERM }}
+  EDL_BLOB_ISOLATION_INBOUND: ${{ vars.EDL_BLOB_ISOLATION_INBOUND }}
+  EDL_BLOB_ISOLATION_OUTBOUND: ${{ vars.EDL_BLOB_ISOLATION_OUTBOUND }}
+  EDL_LEDGER_CONTAINER: ${{ vars.EDL_LEDGER_CONTAINER }}
+  EDL_LEDGER_BLOB: ${{ vars.EDL_LEDGER_BLOB }}
+  EDL_NSP_PROFILE_ID: ${{ vars.EDL_NSP_PROFILE_ID }}
+  EDL_STORAGE_REGION: ${{ vars.EDL_STORAGE_REGION }}
+
+# GitHub-hosted by default; EDL_NSP_PROFILE_ID lets each run admit its own IP to the storage
+# perimeter for the duration of the job. Some hosted runners are never admitted, so a run gets
+# up to six attempts, each on a fresh runner; an attempt that could not reach storage has
+# written nothing. Set EDL_RUNNER_LABELS to a JSON list, e.g. ["self-hosted","edl"], to use a
+# runner inside the admitted address space instead.
+
+# Only issues created by the EDL Feed Console are processed. The body is never interpolated
+# into a shell; edl.py reads it from the event file.
+jobs:
+  apply:
+    if: contains(github.event.issue.body, '<!-- edl-request:v1 -->')
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+
+  apply2:
+    needs: apply
+    if: needs.apply.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+
+  apply3:
+    needs: apply2
+    if: needs.apply2.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+
+  apply4:
+    needs: apply3
+    if: needs.apply3.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+
+  apply5:
+    needs: apply4
+    if: needs.apply4.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    outputs:
+      retry: ${{ steps.edl.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+
+  apply6:
+    needs: apply5
+    if: needs.apply5.outputs.retry == 'true'
+    runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 8
+    environment: edl-feeds
+    permissions:
+      contents: write   # commits the viewer snapshot to the edl-state branch
+      issues: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: edl
+        uses: ./.github/actions/edl
+        with:
+          command: apply
+          final: true

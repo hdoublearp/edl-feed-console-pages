@@ -1,0 +1,68 @@
+name: EDL run
+description: >
+  Runs one edl.py command against the feeds. When the storage account never admits this
+  runner, a non-final attempt reports retry=true instead of failing, so the workflow can
+  try again on a fresh runner. Nothing has been written at that point.
+inputs:
+  command:
+    description: apply or prune
+    required: true
+  final:
+    description: "true on the last attempt: an unreachable storage account then fails the job"
+    default: "false"
+outputs:
+  retry:
+    description: "true when another attempt on a new runner is needed"
+    value: ${{ steps.region.outputs.retry || steps.run.outputs.retry }}
+runs:
+  using: composite
+  steps:
+    # Storage ignores address rules for callers in its own Azure region, so a runner there
+    # can never be admitted. Hand over to a fresh runner straight away.
+    - name: Check runner region
+      id: region
+      if: inputs.final != 'true' && env.EDL_STORAGE_REGION != '' && env.EDL_NSP_PROFILE_ID != ''
+      shell: bash
+      run: |
+        region="$(curl -s --noproxy '*' --max-time 3 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-40 || true)"
+        echo "Runner region: ${region:-unknown}"
+        if [ -n "$region" ] && [ "$region" = "$EDL_STORAGE_REGION" ]; then
+          echo "::notice::Runner is in the storage account's region ($region); retrying on a new one."
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Authorize and validate
+      id: check
+      if: steps.region.outputs.retry != 'true' && inputs.command == 'apply'
+      shell: bash
+      run: python3 .github/edl/edl.py check
+
+    - name: Install Azure SDK
+      if: steps.region.outputs.retry != 'true' && (inputs.command != 'apply' || steps.check.outputs.proceed == 'true')
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/edl-venv"
+        "$RUNNER_TEMP/edl-venv/bin/pip" install --quiet --disable-pip-version-check -r .github/edl/requirements.txt
+
+    - name: Run
+      id: run
+      if: steps.region.outputs.retry != 'true' && (inputs.command != 'apply' || steps.check.outputs.proceed == 'true')
+      shell: bash
+      env:
+        EDL_COMMAND: ${{ inputs.command }}
+        EDL_FINAL: ${{ inputs.final }}
+      run: |
+        rc=0
+        "$RUNNER_TEMP/edl-venv/bin/python" .github/edl/edl.py "$EDL_COMMAND" || rc=$?
+        # 75: storage never admitted this runner; nothing was written.
+        if [ "$rc" = 75 ] && [ "$EDL_FINAL" != "true" ]; then
+          echo "::notice::Storage did not admit this runner; retrying on a new one."
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        exit "$rc"
+
+    - name: Report failure
+      if: failure() && inputs.command == 'apply'
+      shell: bash
+      run: python3 .github/edl/edl.py fail

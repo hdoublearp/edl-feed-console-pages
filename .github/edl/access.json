@@ -1,0 +1,6 @@
+{
+  "temp": { "min_permission": "write" },
+  "perm": { "min_permission": "write" },
+  "isolation": { "min_permission": "write" },
+  "purge": { "min_permission": "write" }
+}
