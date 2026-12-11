@@ -1,6 +1,8 @@
 name: EDL run
 description: >
-  Runs one edl.py command against the feeds. When the storage account never admits this
+  Runs one edl.py command: apply (a request from the console: a block, an edit, a purge, a
+  policy save or a change to the imported and ASN feeds) or prune (expiry plus the scheduled
+  refresh of imported and ASN feeds). When the storage account never admits this
   runner, a non-final attempt reports retry=true instead of failing, so the workflow can
   try again on a fresh runner. Nothing has been written at that point.
 inputs:

@@ -4,6 +4,8 @@ A private GitHub Pages console for adding IP indicators to the Palo Alto externa
 
 This copy ships with placeholders for the organization, resource names and address ranges.
 
+The console opens on an **Overview** of the feeds. The header buttons lead to everything else: **Blocking** (the request form), **IOC viewer**, **Feed aggregator**, **BGP ASN**, **Purge stale**, and the policy version, which is also the way in to the policy editor for those allowed to change it.
+
 Console: `https://<your-pages-site>/` once GitHub Pages is enabled (a private Pages site requires GitHub sign-in and read access to this repository)
 
 The console follows the system light or dark setting; the button at the right of the header switches theme, and the choice is remembered in that browser.
@@ -20,9 +22,23 @@ Every feed refuses entries that touch the never-block list in `docs/policy.json`
 
 ## Connecting GitHub
 
-Select **Connect GitHub** in the console header once per browser and paste a fine-grained personal access token limited to this repository with **Issues: Read and write** and **Contents: Read-only**. The token is stored only in that browser and sent only to api.github.com. While connected, requests are submitted automatically as you and their result is shown in the console. Without a connection the console opens a prefilled GitHub issue instead and you select **Create** there; the IOC viewer is not available.
+Select **Connect GitHub** in the console header once per browser and paste a fine-grained personal access token limited to this repository with **Issues: Read and write** and **Contents: Read-only**. **Actions: Read-only** is optional; with it the Overview also shows when the scheduled workflow last ran. The token is stored only in that browser and sent only to api.github.com. While connected, requests are submitted automatically as you and their result is shown in the console. Without a connection the console opens a prefilled GitHub issue for block requests and purges instead and you select **Create** there; the Overview, the IOC viewer, the feed aggregator, BGP ASN and the policy editor need a connection.
+
+## Overview
+
+The first page. It shows, for the repository the console belongs to:
+
+- **Tiles:** how many feeds there are, how many entries they hold, how many entries are pending expiration, how many expire in the next 24 hours, how many GitHub accounts were active, and how many requests were made in the last 24 hours.
+- **Feeds:** one row per feed file with its kind (Console, Imported, ASN), entries, entries pending expiration, the next expiry, when it last changed, and a trend line of its size.
+- **Live requests:** the most recent requests with the account that made them, what they asked for, how they ended and how long the workflow took. It refreshes every 30 seconds while the page is in front; **Pause** holds the list still.
+- **Service:** the repository, who is connected and with what access, the active policy version and who saved it, when the snapshot last changed, and how much of the hourly GitHub API allowance is left.
+- **Accounts:** the account connected in this browser and the accounts behind the recent requests.
+
+Two things the other editions show are not available here, because this edition has no server of its own. Client IP addresses are not shown: GitHub Pages does not give them to the page, so requests are listed by GitHub account. Fetches of the feeds by firewalls are not shown: the storage account serves those, and its own logs are the place to look. Nothing on this page is stored by the console except the trend, which the workflows keep in `edl-metrics.json` next to the ledger (a sample whenever a feed's size changes and at least every six hours, about 400 samples).
 
 ## Submitting an indicator
+
+Select **Blocking** in the header.
 
 1. Choose the feed and block duration, enter the indicators and a reason, then select **Review & submit**.
 2. Select **Submit**. The console shows progress and the result, usually within a minute. Accepted entries are appended to the end of the feed blob.
@@ -39,9 +55,27 @@ The viewer reads a snapshot that the workflows publish after every change and af
 
 ## Expiry and purging
 
-Entries in Temporary IOC and Isolation are removed automatically once their block duration has passed. The cleanup runs hourly, so an entry can remain for up to an hour past its expiry.
+Entries in Temporary IOC and Isolation are removed automatically once their block duration has passed. The cleanup runs hourly, so an entry can remain for up to an hour past its expiry. The same hourly run fetches the imported feeds that are due and, once a day, rebuilds the ASN feeds.
 
 **Purge stale** in the console header runs the same cleanup immediately. It removes only entries that have already expired. Entries still inside their block duration, everything in the permanent feed, and entries added to a blob by hand are left alone.
+
+## Feed aggregator
+
+**Feed aggregator** in the header imports a list published somewhere else. Give it a name, the list's address and how often to fetch it (1 hour to 7 days). The workflow fetches the list at once, keeps only IP addresses and CIDR ranges, leaves out anything on the never-block list unless you untick that option, and writes the result to `<name>.txt` in the feed container. After that the scheduled workflow fetches it again whenever the interval has passed. The scheduled workflow runs once an hour, so one hour is the shortest interval. If a fetch fails, or the answer contains nothing that looks like an address, the last good copy stays in place and the dialog shows why. Removing an import deletes its blob.
+
+## BGP ASN feeds
+
+**BGP ASN** in the header follows an autonomous system. For each AS number the workflow builds `as<number>.txt` (for example `as64500.txt`) from the statistics files the five regional internet registries publish (ARIN, RIPE NCC, APNIC, LACNIC, AFRINIC): the address blocks registered to the organization that holds the AS number. The feeds are rebuilt once a day by the first scheduled run at or after the time you set (UTC, midnight by default), and **Rebuild all now** does it at once. This is registration data, not the routing table: blocks the organization holds under a different registry account, or announces on someone else's behalf, are not included.
+
+Imported and ASN feeds are not checked against the widest-range limit, since published lists and registry blocks are often wider than /24. Changing either list needs write access to the repository, as shipped.
+
+## Policy editor
+
+The policy version in the header shows which version of the never-block policy is active. For someone allowed to change it (repository administrators, as shipped), hovering it turns it into **Edit policy**; the same editor opens from **Edit policy** on the never-block card under **Blocking**.
+
+The editor is a set of tables, edited in place like the IOC viewer: the never-block list, the limits, block durations, categories, sources, feed names, and earlier versions. There is no JSON to write. **Save** sends the change as a request; the workflow checks it, commits it to `docs/policy.json` as the next version, and the header shows the new version as soon as the request is applied. Every version is kept, and **Versions** loads an earlier one into the editor so it can be saved as the newest. Which feeds exist cannot be changed from the editor.
+
+If two people edit at once, the second save is refused and nothing is lost: reload and repeat the change.
 
 ## How a request is processed
 
@@ -138,7 +172,9 @@ az role assignment create --assignee-object-id $PRINCIPAL_ID --assignee-principa
 az role assignment create --assignee-object-id $PRINCIPAL_ID --assignee-principal-type ServicePrincipal --role "Storage Blob Data Contributor" --scope "$STORAGE_ID/blobServices/default/containers/$LEDGER"
 ```
 
-The role is granted on the two containers only, not the whole account.
+The role is granted on the two containers only, not the whole account. Storage Blob Data Contributor includes deleting blobs, which removing an imported or ASN feed needs. If you use a custom role instead, it must allow read, write and delete on blobs in the feed container.
+
+Imported feeds and ASN feeds are written to the feed container (`$CONTAINER`) under the names shown in the console. Their settings (`edl-sources.json`) and the stored feed sizes (`edl-metrics.json`) go next to the ledger, in `$LEDGER`. None of these needs creating beforehand.
 
 ### 6. Open a network path to storage
 
@@ -233,7 +269,14 @@ gh api -X POST repos/$REPO/pages -f 'source[branch]=main' -f 'source[path]=/docs
 
 In Settings → Pages, set the visibility to **Private** if your plan offers it (GitHub Enterprise Cloud), so only people with read access to the repository can open the console. On other plans the page is public. It holds no credential and cannot write anything by itself, but it does show your never-block list.
 
-Who may submit is decided by repository permission, set in `.github/edl/access.json`. As shipped, anyone with write access to the repository can use every feed.
+Who may do what is decided by repository permission, set in `.github/edl/access.json`. As shipped, anyone with write access to the repository can use every feed and change the imported and ASN feeds, and only repository administrators can change the policy.
+
+The policy editor works by letting the workflow commit `docs/policy.json` to the default branch, and the IOC viewer and Overview by letting it commit to the `edl-state` branch. Both workflows already ask for the permission they need (`contents: write`; the request workflow also `pages: write`, to ask Pages to rebuild after a policy save). Two repository settings can get in the way:
+
+- **Branch protection or a ruleset on the default branch.** If it requires pull requests or reviews, the workflow's commit is refused and the editor reports that the policy was not changed. Either allow GitHub Actions to bypass the rule for that branch, or leave the rule as it is and keep changing `docs/policy.json` by pull request. To take the editor away from everyone, set `"policy": { "min_permission": "admin", "enabled": false }` in `access.json`.
+- **An organization policy that makes the workflow token read-only** and forbids workflows from raising it. The snapshot and the policy editor both need it lifted for this repository.
+
+The scheduled workflow fetches imported lists and the registries' files from the internet. A GitHub-hosted runner can do that as it is; a self-hosted runner needs outbound HTTPS.
 
 ### 8. Test
 
@@ -251,6 +294,8 @@ Who may submit is decided by repository permission, set in `.github/edl/access.j
 2. Open the console, select **Connect GitHub** and follow the prompts.
 3. Submit one test indicator to the Temporary IOC feed with a 1 hour duration. The console should report it applied within about a minute, `temporary.txt` should contain it, and the **IOC viewer** should list it.
 4. Remove it again in the IOC viewer, or let it expire.
+5. Open **Feed aggregator**, import any small public list of IP addresses with a 24 hour interval, and check that `<name>.txt` appears in the feed container and on the Overview. Remove it again, and check that the blob is gone.
+6. As a repository administrator, hover the policy version in the header, open the editor, change a description on the never-block list and select **Save**. The header should show the next version, and `docs/policy.json` on the default branch should have a new commit. If the save is refused with a note about branch protection, see step 7.
 
 Finally, point each Palo Alto EDL object at its blob's URL. How the firewall is admitted to the storage account is outside this repository.
 

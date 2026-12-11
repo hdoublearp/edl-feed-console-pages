@@ -35,10 +35,11 @@ jobs:
   apply:
     if: contains(github.event.issue.body, '<!-- edl-request:v1 -->')
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     outputs:
@@ -54,10 +55,11 @@ jobs:
     needs: apply
     if: needs.apply.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     outputs:
@@ -73,10 +75,11 @@ jobs:
     needs: apply2
     if: needs.apply2.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     outputs:
@@ -92,10 +95,11 @@ jobs:
     needs: apply3
     if: needs.apply3.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     outputs:
@@ -111,10 +115,11 @@ jobs:
     needs: apply4
     if: needs.apply4.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     outputs:
@@ -130,10 +135,11 @@ jobs:
     needs: apply5
     if: needs.apply5.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
+      pages: write      # asks Pages to rebuild after a policy save
       issues: write
       id-token: write
     steps:

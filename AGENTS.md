@@ -36,6 +36,9 @@ These are the invariants. Do not break them without the owner asking for it.
 
 `index.html`, `app.js`, `app.css`, `theme.js`, `validate.js`. No framework, no build step, no dependencies.
 
+- Two views switched from the header: **Overview** (the main page: tiles, feeds table, live requests, service, accounts) and **Blocking** (everything below). Cards animate in when the view changes.
+- Policy pill in the header: shows the active version; for someone who may edit, hovering turns it into the way in to the policy editor.
+- **Feed aggregator** (violet) and **BGP ASN** (lime) dialogs: feeds kept up to date without anyone submitting indicators.
 - Request form: feed, duration, category, source, ticket, reason, a textarea of indicators. Pasted text is tokenized and de-fanged (`[.]`, `(.)`, `[dot]`, `[:]`).
 - Live results list under the textarea: accepted, rejected with the reason, duplicates.
 - Never-block policy panel: every protected entry as a chip, grouped. Chips exempt for the selected feed are green (`chip--exempt`). **A chip glows red (`chip--hit`) while an entered indicator is refused because of it**: `validate()` returns `match` (the policy entry's `cidr`) on a `protected` failure and `runValidation()` toggles the class.
@@ -69,12 +72,14 @@ These repositories are public and were prepared for sharing. They contain no rea
 | Path | Contents |
 |---|---|
 | `docs/` | The GitHub Pages site (page, `policy.json`). |
-| `.github/edl/edl.py` | Everything server-side: validation, authorization, blob access, ledger, expiry, just-in-time network access, viewer snapshot. Commands: `check`, `apply`, `prune`, `fail`, `preflight`. |
-| `.github/edl/access.json` | Minimum repository permission per feed and for purge. |
+| `.github/edl/edl.py` | Everything server-side: validation, authorization, blob access, ledger, expiry, just-in-time network access, the snapshot, stored feed sizes, applying policy saves and source changes. Commands: `check`, `apply`, `prune`, `fail`, `preflight`. |
+| `.github/edl/sources.py` | Imported feeds and ASN feeds: settings, checks, fetching, registry parsing, screening, what is due. Pure: no storage, no GitHub. |
+| `.github/edl/policy_edit.py` | Checks a policy sent by the editor and summarizes what changed. Pure. |
+| `.github/edl/access.json` | Minimum repository permission per feed and for `purge`, `sources` and `policy`; `"enabled": false` switches an entry off. |
 | `.github/actions/edl/action.yml` | Composite action that runs one `edl.py` command and reports `retry=true` when storage never admitted the runner. |
 | `.github/workflows/edl-request.yml` | Runs on a new issue carrying the marker `<!-- edl-request:v1 -->`. |
-| `.github/workflows/edl-prune.yml` | Hourly expiry (cron `7 * * * *`) and manual dispatch. |
-| `tests/` | `test_edl.py`, `test_validate.js`, `vectors.json`. |
+| `.github/workflows/edl-prune.yml` | Hourly (cron `7 * * * *`) and manual dispatch: expiry, then the imported and ASN feeds that are due, then the snapshot. |
+| `tests/` | `test_edl.py`, `test_features.py`, `test_validate.js`, `vectors.json`. |
 | `README.md` | What it is, how to use it, and the full step-by-step Azure and GitHub setup. |
 | `EDL-SETUP.md` | Reference: how the pieces work and how to change them. |
 
@@ -84,6 +89,38 @@ These repositories are public and were prepared for sharing. They contain no rea
 2. `edl-request.yml` runs. `edl.py check` reads the issue from the event file, checks the author's repository permission against `access.json` (`read`, `write`, `admin`; triage counts as read, maintain as write; a feed with no `min_permission` is admin-only) and validates every entry again.
 3. `edl.py apply` signs in to Azure with the workflow's federated identity (GitHub OIDC token exchanged through `ClientAssertionCredential`; no secret exists anywhere), writes the feed blob and the ledger, comments the result on the issue, closes and labels it (`edl:applied`, `edl:rejected`, `edl:denied`).
 4. After every change and every hourly prune the workflow commits `state.json` to the `edl-state` branch. The IOC viewer reads that snapshot through the GitHub API. Do not protect that branch against the workflow token.
+
+### Overview, sources and the policy editor in this edition
+
+This edition has no server process, so the features the local edition implements with a server are split between the page (reads) and the workflows (writes). Every write is still a request issue; nothing new can change anything without going through `checked_request()`.
+
+**Request actions** (all in the same `{"v":1,...}` JSON block, parsed by `parse_request()` before any feed lookup):
+
+| Action | Sent by | Authorized by `access.json` key | Applied by |
+|---|---|---|---|
+| (none) / `edit` / `purge` | request form, viewer, Purge stale | the feed id / `purge` | as before |
+| `source` with `op` | aggregator and ASN dialogs | `sources` (write, as shipped) | `apply_source()` |
+| `policy` with `base_version` and `policy` | policy editor | `policy` (admin, as shipped) | `apply_policy()` |
+
+**Repository files.** `repo_get(path, branch)` / `repo_put(path, text, message, branch, sha)` read and commit one file through the contents API with the workflow token. `publish_state()` uses them for `state.json`; the policy editor for `docs/policy.json` (default branch) and `policy-history/` (`edl-state`). Tests set `EDL_REPO_DIR`, which turns both into reads and writes under `<dir>/<branch or _default>/`, and makes `Policy.load()` read the "committed" policy from there.
+
+**Policy save (`apply_policy`).** `policy_edit.check(new, current, Policy)` rebuilds the policy from a copy of the current one, so `repo`, `marker`, which feeds exist, `ttl` and `targets` cannot be changed by a request. `base_version` must equal the version in this run's checkout, and `apply_policy()` checks again against the file on the branch right before committing, because a checkout can be older than the branch (two saves seconds apart). History: both the replaced and the new version go to `policy-history/v<6 digits>.json` on `edl-state`, listed in `policy-history/index.json`. History is best effort; the save does not fail over it. After the commit the workflow calls `POST /repos/{repo}/pages/builds` (needs `pages: write`), because a push made with the workflow token may not start a Pages build; failure is logged as a notice and ignored.
+
+**Sources (`apply_source`, `refresh_sources`, `refresh_due`).** Settings and last results are `edl-sources.json` in the ledger container, changed only through `change_sources()` (ETag-guarded). Unlike the local edition there is no background thread: `import-add`, `import-refresh`, `asn-add` and `asn-refresh` fetch inside the request's own run, and `cmd_prune()` calls `refresh_due()` after expiry. That makes one hour the shortest interval; the page offers 1 h to 7 d and `sources.MIN_INTERVAL` is 60. `asn_time` is UTC here (runners have no meaningful local time). Imported and ASN blobs are created by `write_feed()` in `EDL_CONTAINER`: this is a deliberate exception to rule 7, because their names come from validated settings, not from a repository variable someone typed. An import may not take a name used by any `EDL_BLOB_*` value or shaped like `as<digits>`. Removal calls `store.delete()`. Registry files are downloaded into a temporary directory and deleted as soon as they are parsed; nothing is cached between runs. `sources.http_get` is the one function that touches the network, and tests replace it.
+
+**Snapshot (`extend_state`).** `state.json` gained `files` (every feed blob with kind `console`/`imported`/`asn` and entry count), `sources` (`sources.listing()`), `trends` + `trend_hours`, `feed_base` (`https://<account>.blob.core.windows.net/<container>/`) and `policy_version`. It is still committed only when something other than `generated_at` changed. An old snapshot without these keys still works: the page falls back to the policy's feeds.
+
+**Stored feed sizes (`record_metrics`).** `edl-metrics.json` in the ledger container: `[epoch, {file: count}]`, appended when a count changed or six hours passed, capped at `METRICS_KEEP` (400). Thinned to about `TREND_POINTS` for the snapshot. There are no fetch counts in this edition: storage serves the feeds and the console never sees a fetch.
+
+**Page.**
+
+- `loadSnapshot()` is the single reader of `state.json`; the Overview, the IOC viewer and both source dialogs share it. `repoJson(path, branch)` reads any JSON file through the contents API.
+- **Overview:** `feedStats()` computes entries, pending, expired, expiring in 24 hours and next expiry per file from the snapshot rows. `loadLive()` lists the repository's issues (`[EDL]` titles only) and `renderLive()` derives the request list, the accounts and the 24 hourly bars from that one list. Polling: snapshot every 60 s, issues every 30 s, only while the view is shown, the tab is visible and a token is connected. Nothing is stored. **No client IP addresses and no session list exist in this edition, and the page says so**: the owner asked for IPs and a session count, and this is the nearest honest equivalent. Do not fake them.
+- `loadRun()` asks for the last `edl-prune.yml` run once; it needs Actions: Read-only on the token, which is optional, and the row is left out without it.
+- **Permissions:** `loadAccess()` reads the account's permission from `GET /repos/{repo}` and the minimums from `.github/edl/access.json` through the API, and sets `me.can.policy` / `me.can.sources`. It only decides what the page offers.
+- **Policy:** `applyPolicy()` is the single place that puts a policy on the page. `init()` loads the published `policy.json`; once connected, `refreshPolicy()` reads `docs/policy.json` from the repository and applies it if the version differs, so the header pill follows a save at once even while Pages is a build behind. The editor (`pe`, `PTABS`, `renderEditor`) is the local edition's, with `savePolicy()` sending a `policy` request (compact JSON, refused by the page above 60,000 characters) and history read from `policy-history/`.
+- `sendRequest(title, body, fallbackUrl, onApplied, stepNames)`: `fallbackUrl` null means the request needs a connection (sources, policy). `requestBody()` builds every issue body.
+- CSS is the local edition's `app.css` minus the sign-in rules. Accents: `--agg` violet, `--asn` lime, `--pol` pink.
 
 ### Network access to storage (the hard part)
 
@@ -96,6 +133,7 @@ The design assumes the storage account sits inside an Azure network security per
 
 ### Edition-specific rules
 
+- **No local administrator and no SAML here.** Identity is the GitHub account; "admin" means repository admin permission. Keep it that way.
 - **Cache busting.** `docs/index.html` loads its stylesheet and three scripts with `?v=<number>`. Raise that number on all four whenever any of them changes. GitHub Pages lets browsers cache for ten minutes and a mixed old/new set breaks the page.
 - `docs/policy.json` has a `repo` field (`YOUR-ORG/edl-console` as shipped) that the page uses to find the repository. It is a placeholder on purpose.
 - Federated credential subject is `repo:ORG/REPO:environment:edl-feeds`. Some organizations issue an ID-stamped form (`repo:ORG@<org id>/REPO@<repo id>:environment:edl-feeds`) and reject the plain one; the README explains how to tell.
@@ -109,20 +147,30 @@ python3 tests/test_edl.py
 ```
 
 ```bash
+python3 tests/test_features.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-`test_edl.py` runs the real commands against a temporary directory (`EDL_LOCAL_DIR`) with GitHub calls in dry-run (`EDL_DRY_RUN`), so it prints `[dry-run]` lines and one expected failure message before `py: all passed`.
+`test_features.py` runs policy saves, source changes, the scheduled refresh, the snapshot and the stored sizes end to end against two temporary directories (`EDL_LOCAL_DIR` for storage, `EDL_REPO_DIR` for the repository) with a fake `sources.http_get`. Where `node` is not installed, the JavaScript vectors can be run with `osascript -l JavaScript` on macOS. `test_edl.py` runs the real commands against a temporary directory (`EDL_LOCAL_DIR`) with GitHub calls in dry-run (`EDL_DRY_RUN`), so it prints `[dry-run]` lines and one expected failure message before `py: all passed`.
 
 ### What has and has not been verified
 
 - Verified: both test suites; the page in a browser.
+- Verified for the overview, sources and policy editor: `test_features.py`, `test_edl.py`, the JavaScript vectors (123 of 123), and `app.js` parsing. In a browser against a stand-in for api.github.com (a script that answered the page's calls from a snapshot produced by the real `edl.py`, and closed request issues the way the workflow does): the Overview unconnected and connected, tiles, feeds table with trends, request list, service and accounts cards; switching to Blocking with the cards animating; the red glow on a never-block chip; opening the editor from the header pill, a refused save with its message, a save to version 2 with the pill, the form's validation and the chips following at once, loading version 1 back and saving it as version 3; importing a feed, a duplicate being refused, following an AS number, setting the daily time; what a write-only and a read-only account are offered; both themes.
+- **Not verified, because nothing here was run against GitHub or Azure:** the workflows themselves after this change; the workflow token committing `docs/policy.json` to a real default branch (with or without branch protection); whether that push starts a Pages build by itself or needs the `pages/builds` call, and whether that call works for a site deployed from a branch; `pages: write` being accepted in the job permissions of a repository without Pages; blob delete and blob creation in the feed container under the documented role; a fetch of a real public list and of the real registry files from a GitHub-hosted runner, and how long the ASN rebuild takes there (the 20 minute limit is an estimate); the contents API returning `state.json` raw once it grows past 1 MB (the API documents raw up to 100 MB); the pill's hover state with a real pointer.
 - The step-by-step setup in the README was written from the code and its flags were checked against the installed `az` and `gh` CLIs, but the commands were not run against a live Azure subscription as written.
 - The statement that private GitHub Pages needs GitHub Enterprise Cloud is from general knowledge, not checked against current GitHub documentation.
 
 ## Ideas that were considered and left out
 
 Do not add these unprompted; ask first.
+
+- Showing client IP addresses or firewall fetches in this edition (would need storage diagnostic logs and a way to read them from the page; the storage account's own logs are the place for it).
+- Committing the snapshot every hour so the Overview can show the last run without Actions: Read-only (it would add 24 commits a day to `edl-state`).
+- Adding or removing feeds from the policy editor (feed blobs, variables and the ledger are keyed by feed id).
 
 - Per-user accounts or role management inside the local edition (it has one administrator plus SAML operators by design).
 - Restricting SAML sign-in by group or attribute inside the console (assignment at the identity provider does this).

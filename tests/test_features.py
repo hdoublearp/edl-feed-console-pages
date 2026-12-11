@@ -1,0 +1,297 @@
+"""python3 tests/test_features.py  -- the policy editor, imported feeds, ASN feeds and the
+snapshot the overview reads, run end to end against local directories. Nothing here touches
+the network: storage is a directory, the repository is a directory, and fetching is faked."""
+import contextlib
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("edl", ROOT / ".github" / "edl" / "edl.py")
+edl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(edl)
+src = edl.src
+failures = 0
+
+
+def check(name, cond):
+    global failures
+    if not cond:
+        failures += 1
+        print("FAIL", name)
+
+
+WEB = {}          # address -> text, or an Exception to raise
+
+
+def fake_get(url, limit, dest=None):
+    body = WEB.get(url)
+    if body is None:
+        raise src.SourceError("The server answered HTTP 404.")
+    if isinstance(body, Exception):
+        raise body
+    if dest:
+        Path(dest).write_text(body)
+        return None
+    return body
+
+
+src.http_get = fake_get
+
+
+def run(cmd, tmp, login, request, perm=None):
+    """Run one command as the workflow would; returns (check output, what was printed)."""
+    policy = edl.Policy.load()
+    body = policy.data["marker"] + "\n```json\n" + json.dumps(request) + "\n```\n"
+    event = tmp / "event.json"
+    event.write_text(json.dumps({"issue": {"number": 7, "user": {"login": login}, "body": body}}))
+    out = tmp / "out.txt"
+    out.write_text("")
+    os.environ.update(GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="o/r",
+                      EDL_DRY_RUN="1", EDL_LOCAL_DIR=str(tmp / "store"), EDL_REPO_DIR=str(tmp / "repo"),
+                      EDL_CONTAINER="edl", EDL_BLOB_TEMP="temp.txt", EDL_BLOB_PERM="perm.txt",
+                      EDL_BLOB_ISOLATION_INBOUND="isolationinbound.txt", EDL_BLOB_ISOLATION_OUTBOUND="isolationoutbound.txt",
+                      EDL_ASN_REGISTRIES="https://registry.example/one,https://registry.example/two|https://mirror.example/two")
+    os.environ["EDL_TEST_PERMISSION"] = perm or {"alice": "write", "carol": "admin"}.get(login, "none")
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        if cmd == "prune":
+            edl.cmd_prune(policy)
+        else:
+            getattr(edl, "cmd_" + cmd)(policy)
+    return out.read_text().strip(), said.getvalue()
+
+
+def label(said):
+    for line in said.splitlines():
+        if "/labels " in line:
+            return json.loads(line.split("/labels ", 1)[1])["labels"][0]
+    return None
+
+
+with tempfile.TemporaryDirectory() as d:
+    tmp = Path(d)
+    store = tmp / "store" / "edl"
+    store.mkdir(parents=True)
+    (store / "temp.txt").write_text("45.155.205.233\n")
+    (store / "perm.txt").write_text("")
+    repo = tmp / "repo"
+    saved = repo / "_default" / "docs" / "policy.json"
+    state_dir = repo / "edl-state"
+    os.environ["EDL_REPO_DIR"] = str(repo)
+    shipped = json.loads((ROOT / "docs" / "policy.json").read_text())
+    state = lambda: json.loads((state_dir / "state.json").read_text())
+
+    # ---------------------------------------------------------------- policy editor
+    v0 = shipped["version"]
+    edited = json.loads(json.dumps(shipped))
+    edited["protected"].append({"group": "Partners", "cidr": "192.0.2.77", "label": "Partner VPN"})
+    edited["max_entries"] = 123
+    edited["feeds"] = edited["feeds"][:1]        # which feeds exist is not the editor's to change
+    save = {"v": 1, "action": "policy", "base_version": v0, "policy": edited}
+
+    check("writer may not save the policy", run("check", tmp, "alice", save)[0] == "proceed=false")
+    check("admin may save the policy", run("check", tmp, "carol", save)[0] == "proceed=true")
+    rules = json.loads(edl.ACCESS_PATH.read_text())
+    off = tmp / "access.json"
+    off.write_text(json.dumps({**rules, "policy": {"min_permission": "admin", "enabled": False}}))
+    shipped_access, edl.ACCESS_PATH = edl.ACCESS_PATH, off
+    check("editor switched off refuses even an admin", run("check", tmp, "carol", save)[0] == "proceed=false")
+    edl.ACCESS_PATH = shipped_access
+    check("shipped access rules: policy is admin only, sources need write",
+          rules["policy"] == {"min_permission": "admin"} and rules["sources"] == {"min_permission": "write"})
+    check("stale base version refused", run("check", tmp, "carol", {**save, "base_version": v0 - 1})[0] == "proceed=false")
+    check("missing base version refused", run("check", tmp, "carol", {k: v for k, v in save.items() if k != "base_version"})[0] == "proceed=false")
+    bad = json.loads(json.dumps(edited))
+    bad["protected"][0]["cidr"] = "not-an-address"
+    check("invalid range refused", run("check", tmp, "carol", {**save, "policy": bad})[0] == "proceed=false")
+    check("nothing saved by a writer", run("apply", tmp, "alice", save) and not saved.exists())
+
+    _, said = run("apply", tmp, "carol", save)
+    new = json.loads(saved.read_text()) if saved.exists() else {}
+    check("save is labelled applied", label(said) == "edl:applied")
+    check("save bumps the version", new.get("version") == v0 + 1 and new.get("updated_by") == "carol")
+    check("save keeps the edit", new.get("max_entries") == 123 and any(p["cidr"] == "192.0.2.77/32" or p["cidr"] == "192.0.2.77" for p in new.get("protected", [])))
+    check("save cannot drop feeds", [f["id"] for f in new.get("feeds", [])] == [f["id"] for f in shipped["feeds"]])
+    check("save keeps what the editor does not offer", new.get("repo") == shipped["repo"] and new.get("marker") == shipped["marker"])
+    index = json.loads((state_dir / "policy-history" / "index.json").read_text())
+    check("history lists both versions, newest first", [r["version"] for r in index] == [v0 + 1, v0])
+    kept = json.loads((state_dir / "policy-history" / f"v{v0:06d}.json").read_text())
+    check("history keeps the replaced version whole", kept["policy"] == shipped)
+    kept = json.loads((state_dir / "policy-history" / f"v{v0 + 1:06d}.json").read_text())
+    check("history keeps the new version with its author", kept["policy"] == new and kept["saved_by"] == "carol")
+
+    check("new version is what requests are checked against",
+          run("check", tmp, "alice", {"v": 1, "feed": "temp", "ttl_hours": 24, "category": "c2", "source": "siem", "ticket": "",
+                                      "reason": "test", "entries": ["192.0.2.77"]})[0] == "proceed=false")
+    _, said = run("apply", tmp, "carol", save)
+    check("a second save from the old version is refused", label(said) == "edl:rejected" and json.loads(saved.read_text())["version"] == v0 + 1)
+
+    # A run whose checkout is older than the branch must not replace what it has not seen.
+    stale = edl.Policy(shipped)
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        edl.apply_policy(stale, 7, "carol", {"data": edl.policy_edit.check(edited, shipped, edl.Policy)})
+    check("stale checkout does not overwrite", label(said.getvalue()) == "edl:rejected" and json.loads(saved.read_text())["version"] == v0 + 1)
+
+    restore = {"v": 1, "action": "policy", "base_version": v0 + 1, "policy": shipped}
+    _, said = run("apply", tmp, "carol", restore)
+    now = json.loads(saved.read_text())
+    check("restoring an old version makes a new one", now["version"] == v0 + 2 and now["max_entries"] == shipped["max_entries"]
+          and len(now["protected"]) == len(shipped["protected"]))
+
+    # ---------------------------------------------------------------- imported feeds
+    WEB["https://feeds.example/bad.txt"] = "# comment\n45.9.148.3\n45.9.148.3\n198.18.1.1\n10.0.0.0/8\n45.155.206.0/24 ; note\nnot an ip\n"
+    add = {"v": 1, "action": "source", "op": "import-add", "name": "threat-one", "url": "https://feeds.example/bad.txt",
+           "interval": 60, "label": "Test feed", "screen": True}
+    check("reader may not import", run("check", tmp, "mallory", add, perm="read")[0] == "proceed=false")
+    check("writer may import", run("check", tmp, "alice", add)[0] == "proceed=true")
+    for name, change in (("bad name", {"name": "Bad Name!"}), ("asn-like name", {"name": "as1000"}),
+                         ("short interval", {"interval": 5}), ("ftp address", {"url": "ftp://feeds.example/x"}),
+                         ("credentials in address", {"url": "https://u:p@feeds.example/x"}), ("unknown op", {"op": "import-explode"})):
+        check(f"import refused: {name}", run("check", tmp, "alice", {**add, **change})[0] == "proceed=false")
+    check("own feed name refused", label(run("apply", tmp, "alice", {**add, "name": "temp"})[1]) == "edl:rejected")
+
+    _, said = run("apply", tmp, "alice", add)
+    feed = store / "threat-one.txt"
+    check("import is labelled applied", label(said) == "edl:applied")
+    check("import fetched at once, screened and de-duplicated",
+          feed.exists() and feed.read_text() == "45.9.148.3\n45.155.206.0/24\n")
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    check("import recorded", cfg["imports"][0]["count"] == 2 and cfg["imports"][0]["added_by"] == "alice"
+          and sum(cfg["imports"][0]["skipped"].values()) >= 3)
+    check("duplicate import refused", label(run("apply", tmp, "alice", add)[1]) == "edl:rejected")
+    snap = state()
+    row = next(f for f in snap["files"] if f["file"] == "threat-one.txt")
+    check("snapshot lists the imported feed", row["kind"] == "imported" and row["entries"] == 2)
+    check("snapshot lists the console's feeds",
+          next(f for f in snap["files"] if f["file"] == "temp.txt")["kind"] == "console" and len([f for f in snap["files"] if f["kind"] == "console"]) == 4)
+    check("snapshot carries the source settings", snap["sources"]["imports"][0]["name"] == "threat-one" and snap["sources"]["asn_time"] == "00:00")
+
+    # Not due yet: the hourly run leaves it alone. Due: it is fetched again.
+    WEB["https://feeds.example/bad.txt"] = "45.9.148.9\n"
+    run("prune", tmp, "", {})
+    check("not fetched before its interval", feed.read_text() == "45.9.148.3\n45.155.206.0/24\n")
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    cfg["imports"][0]["last_run"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=55)).isoformat()
+    (store / "edl-sources.json").write_text(json.dumps(cfg))
+    run("prune", tmp, "", {})
+    check("fetched by the scheduled run once due", feed.read_text() == "45.9.148.9\n")
+    check("snapshot follows", next(f for f in state()["files"] if f["file"] == "threat-one.txt")["entries"] == 1)
+
+    # A failing source keeps its last good list and records why.
+    WEB["https://feeds.example/bad.txt"] = src.SourceError("The server answered HTTP 503.")
+    _, said = run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "import-refresh", "name": "threat-one"})
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    check("failed fetch keeps the list", feed.read_text() == "45.9.148.9\n" and "503" in cfg["imports"][0]["error"])
+    WEB["https://feeds.example/bad.txt"] = "<html>nothing here</html>\n"
+    run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "import-refresh", "name": "threat-one"})
+    check("an answer with no addresses keeps the list", feed.read_text() == "45.9.148.9\n")
+    check("refresh of an unknown feed refused",
+          label(run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "import-refresh", "name": "nope"})[1]) == "edl:rejected")
+
+    # ---------------------------------------------------------------- ASN feeds
+    WEB["https://registry.example/one"] = (
+        "2|arin|20260101|5|19700101|20260101|+0000\n"
+        "arin|US|asn|64500|1|20200101|assigned|ORG-A\n"
+        "arin|US|ipv4|45.140.0.0|768|20200101|assigned|ORG-A\n"
+        "arin|US|ipv4|198.18.0.0|256|20200101|assigned|ORG-A\n"
+        "arin|US|ipv6|2a0e:b107::|32|20200101|allocated|ORG-A\n"
+        "arin|US|ipv4|45.150.0.0|256|20200101|assigned|ORG-B\n"
+        "arin|US|ipv4|45.160.0.0|256|20200101|reserved|ORG-A\n")
+    WEB["https://mirror.example/two"] = (
+        "ripencc|NL|asn|64510|4|20200101|allocated|ORG-R\n"
+        "ripencc|NL|ipv4|45.170.0.0|256|20200101|allocated|ORG-R\n")
+    asn = {"v": 1, "action": "source", "op": "asn-add", "asn": "AS64500", "label": "Example network"}
+    check("bad AS number refused", run("check", tmp, "alice", {**asn, "asn": "ASabc"})[0] == "proceed=false")
+    check("AS number out of range refused", run("check", tmp, "alice", {**asn, "asn": 4294967295})[0] == "proceed=false")
+    _, said = run("apply", tmp, "alice", asn)
+    built = store / "as64500.txt"
+    check("ASN feed is labelled applied", label(said) == "edl:applied")
+    check("ASN feed built from the organization's blocks, screened",
+          built.exists() and built.read_text() == "45.140.0.0/23\n45.140.2.0/24\n2a0e:b107::/32\n")
+    run("apply", tmp, "alice", {**asn, "asn": 64512})
+    check("AS number inside a block of several is found through a mirror", (store / "as64512.txt").read_text() == "45.170.0.0/24\n")
+    _, said = run("apply", tmp, "alice", {**asn, "asn": 65000})
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    check("unknown AS number gives an empty feed and says why",
+          (store / "as65000.txt").read_text() == "" and "No registry" in next(a for a in cfg["asns"] if a["asn"] == 65000)["error"])
+    check("duplicate AS number refused", label(run("apply", tmp, "alice", asn)[1]) == "edl:rejected")
+
+    _, said = run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "asn-time", "time": "03:30"})
+    check("daily time saved", json.loads((store / "edl-sources.json").read_text())["asn_time"] == "03:30" and label(said) == "edl:applied")
+    check("bad daily time refused", run("check", tmp, "alice", {"v": 1, "action": "source", "op": "asn-time", "time": "25:00"})[0] == "proceed=false")
+
+    # The daily rebuild: runs once after the time has come round, not again the same day.
+    WEB["https://registry.example/one"] += "arin|US|ipv4|45.141.0.0|256|20200101|assigned|ORG-A\n"
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    cfg["asn_last_run"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=2)).isoformat()
+    (store / "edl-sources.json").write_text(json.dumps(cfg))
+    run("prune", tmp, "", {})
+    check("daily rebuild picks up new blocks", "45.141.0.0/24" in built.read_text())
+    WEB["https://registry.example/one"] += "arin|US|ipv4|45.142.0.0|256|20200101|assigned|ORG-A\n"
+    run("prune", tmp, "", {})
+    check("no second rebuild the same day", "45.142.0.0/24" not in built.read_text())
+    _, said = run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "asn-refresh"})
+    check("rebuild on request", "45.142.0.0/24" in built.read_text() and label(said) == "edl:applied")
+
+    # All registries unreachable: lists are kept.
+    kept_web, before = dict(WEB), built.read_text()
+    for k in list(WEB):
+        if "registry" in k or "mirror" in k:
+            del WEB[k]
+    run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "asn-refresh"})
+    cfg = json.loads((store / "edl-sources.json").read_text())
+    check("unreachable registries keep the lists", built.read_text() == before and "Not updated" in cfg["asns"][0]["error"])
+    WEB.update(kept_web)
+
+    snap = state()
+    check("snapshot lists ASN feeds", [f["file"] for f in snap["files"] if f["kind"] == "asn"] == ["as64500.txt", "as64512.txt", "as65000.txt"])
+    check("snapshot has a trend per feed", set(snap["trends"]) >= {"temp.txt", "threat-one.txt", "as64500.txt"}
+          and snap["trends"]["threat-one.txt"][-1] == 1 and snap["trends"]["as64500.txt"][0] is None)
+
+    # ---------------------------------------------------------------- removal
+    _, said = run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "asn-remove", "asn": 64512})
+    check("ASN feed removed with its blob", not (store / "as64512.txt").exists() and label(said) == "edl:applied")
+    run("apply", tmp, "alice", {"v": 1, "action": "source", "op": "import-remove", "name": "threat-one"})
+    check("imported feed removed with its blob", not feed.exists())
+    check("console feeds are not touched", (store / "temp.txt").read_text() == "45.155.205.233\n")
+    check("snapshot drops removed feeds", not [f for f in state()["files"] if f["file"] in ("as64512.txt", "threat-one.txt")])
+
+    # ---------------------------------------------------------------- stored metrics
+    samples = lambda: json.loads((store / "edl-metrics.json").read_text())["samples"]
+    n = len(samples())
+    run("prune", tmp, "", {})
+    check("no new sample when nothing changed", len(samples()) == n)
+    raw = json.loads((store / "edl-metrics.json").read_text())
+    raw["samples"][-1][0] -= 7 * 3600
+    (store / "edl-metrics.json").write_text(json.dumps(raw))
+    run("prune", tmp, "", {})
+    check("a sample is stored after six quiet hours", len(samples()) == n + 1)
+    raw = {"samples": [[i, {"temp.txt": i}] for i in range(1000)]}
+    (store / "edl-metrics.json").write_text(json.dumps(raw))
+    run("prune", tmp, "", {})
+    check("samples are capped", len(samples()) == edl.METRICS_KEEP)
+    snap = state()
+    check("trend is thinned and ends on the newest", len(snap["trends"]["temp.txt"]) <= 2 * edl.TREND_POINTS and snap["trends"]["temp.txt"][-1] == 1)
+    before = (state_dir / "state.json").read_text()
+    run("prune", tmp, "", {})
+    check("unchanged snapshot is not committed again", (state_dir / "state.json").read_text() == before)
+
+# ---------------------------------------------------------------- pure checks
+try:
+    src.check_destination("http://127.0.0.1/feed.txt")
+    check("loopback destination refused", False)
+except src.SourceError:
+    pass
+at = dt.datetime(2026, 12, 10, 12, 0, tzinfo=dt.timezone.utc)
+cfg = src.parse(json.dumps({"asns": [{"asn": 1, "last_run": "x"}], "asn_time": "13:00", "asn_last_run": "2026-12-09T13:07:00+00:00"}))
+check("daily time not reached yet", src.asns_due(cfg, at) == ([], False))
+check("daily time reached", src.asns_due(cfg, at + dt.timedelta(hours=1, minutes=7)) == ([1], True))
+
+print("FAILED" if failures else "features: all passed")
+sys.exit(1 if failures else 0)

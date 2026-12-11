@@ -1,8 +1,11 @@
-name: EDL prune expired
+name: EDL prune and refresh
 
 on:
   schedule:
-    # Hourly: each run opens a short network window, so keep them infrequent.
+    # Hourly: each run opens a short network window, so keep them infrequent. A run removes
+    # expired entries, then fetches the imported feeds whose interval has passed and, on the
+    # first run at or after the daily time, rebuilds the ASN feeds. That makes one hour the
+    # shortest interval an imported feed can have.
     - cron: "7 * * * *"
   workflow_dispatch:
 
@@ -38,10 +41,10 @@ jobs:
   prune:
     if: vars.EDL_NSP_PROFILE_ID != '' || vars.EDL_RUNNER_LABELS != ''
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     outputs:
       retry: ${{ steps.edl.outputs.retry }}
@@ -56,10 +59,10 @@ jobs:
     needs: prune
     if: needs.prune.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     outputs:
       retry: ${{ steps.edl.outputs.retry }}
@@ -74,10 +77,10 @@ jobs:
     needs: prune2
     if: needs.prune2.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     outputs:
       retry: ${{ steps.edl.outputs.retry }}
@@ -92,10 +95,10 @@ jobs:
     needs: prune3
     if: needs.prune3.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     outputs:
       retry: ${{ steps.edl.outputs.retry }}
@@ -110,10 +113,10 @@ jobs:
     needs: prune4
     if: needs.prune4.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     outputs:
       retry: ${{ steps.edl.outputs.retry }}
@@ -128,10 +131,10 @@ jobs:
     needs: prune5
     if: needs.prune5.outputs.retry == 'true'
     runs-on: ${{ fromJSON(vars.EDL_RUNNER_LABELS || '["ubuntu-latest"]') }}
-    timeout-minutes: 8
+    timeout-minutes: 20   # registry files for the ASN feeds are large
     environment: edl-feeds
     permissions:
-      contents: write   # commits the viewer snapshot to the edl-state branch
+      contents: write   # commits the snapshot the console reads to the edl-state branch
       id-token: write
     steps:
       - uses: actions/checkout@v4

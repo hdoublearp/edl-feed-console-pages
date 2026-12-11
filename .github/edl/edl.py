@@ -3,7 +3,8 @@
 
   edl.py check   authorize the issue author and validate the request (no Azure access)
   edl.py apply   check again, then write the entries to the feed blob
-  edl.py prune   remove expired entries from the expiring feeds
+  edl.py prune   remove expired entries from the expiring feeds, then refresh the imported
+                 and ASN feeds that are due
   edl.py fail    comment on the issue that the run failed
   edl.py preflight   report whether the runner can reach the storage account
 
@@ -22,12 +23,19 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import policy_edit  # noqa: E402
+import sources as src  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
+POLICY_REPO_PATH = "docs/policy.json"
+POLICY_HISTORY = "policy-history"
 POLICY_PATH = ROOT / "docs" / "policy.json"
 ACCESS_PATH = ROOT / ".github" / "edl" / "access.json"
 MAX_BODY = 60_000
@@ -51,7 +59,8 @@ class Policy:
 
     @classmethod
     def load(cls):
-        return cls(json.loads(POLICY_PATH.read_text()))
+        saved = repo_test_file(POLICY_REPO_PATH, None)      # tests only; a run reads its checkout
+        return cls(json.loads((saved if saved and saved.exists() else POLICY_PATH).read_text()))
 
     def validate(self, raw, feed_id=None):
         """Return (True, canonical_value) or (False, code, message)."""
@@ -207,6 +216,13 @@ class AzureStore:
         except (ResourceExistsError, ResourceModifiedError) as e:
             raise Conflict() from e
 
+    def delete(self, container, name):
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            self.svc.get_blob_client(container, name).delete_blob()
+        except ResourceNotFoundError:
+            pass
+
 
 class LocalStore:
     """Directory-backed store for tests (EDL_LOCAL_DIR)."""
@@ -227,6 +243,11 @@ class LocalStore:
         p = self.root / container / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
+
+    def delete(self, container, name):
+        p = self.root / container / name
+        if p.exists():
+            p.unlink()
 
 
 # ---- just-in-time network access
@@ -440,6 +461,50 @@ def gh(method, path, body=None, token=None):
         return e.code, {}
 
 
+# ---- files in the repository (the policy on the default branch, snapshots on the state branch)
+
+def repo_test_file(path, branch):
+    """Tests keep "repository" files in a directory (EDL_REPO_DIR) instead of calling GitHub."""
+    root = os.environ.get("EDL_REPO_DIR")
+    return Path(root) / (branch or "_default") / path if root else None
+
+
+def repo_get(path, branch=None):
+    """(text, sha) of a file in this repository, (None, sha) if it is too large to be
+    returned inline, (None, None) if it does not exist. branch None is the default branch."""
+    local = repo_test_file(path, branch)
+    if local:
+        if not local.exists():
+            return None, None
+        text = local.read_text()
+        return text, hashlib.sha1(text.encode()).hexdigest()
+    status, cur = gh("GET", f"/repos/{os.environ['GITHUB_REPOSITORY']}/contents/{path}" + (f"?ref={branch}" if branch else ""))
+    if status != 200 or not isinstance(cur, dict) or not cur.get("sha"):
+        return None, None
+    try:
+        return (base64.b64decode(cur["content"]).decode("utf-8") if cur.get("content") else None), cur["sha"]
+    except ValueError:
+        return None, cur["sha"]
+
+
+def repo_put(path, text, message, branch=None, sha=None):
+    """Commit one file. sha is the version being replaced; a mismatch fails. True on success."""
+    local = repo_test_file(path, branch)
+    if local:
+        if (hashlib.sha1(local.read_text().encode()).hexdigest() if local.exists() else None) != sha:
+            return False
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text(text)
+        return True
+    body = {"message": message, "content": base64.b64encode(text.encode()).decode()}
+    if branch:
+        body["branch"] = branch
+    if sha:
+        body["sha"] = sha
+    status, _ = gh("PUT", f"/repos/{os.environ['GITHUB_REPOSITORY']}/contents/{path}", body)
+    return status in (200, 201)
+
+
 def respond(number, label, message, reason):
     repo = os.environ["GITHUB_REPOSITORY"]
     base = f"/repos/{repo}/issues/{number}"
@@ -454,8 +519,10 @@ PERMISSION_RANK = {"none": 0, "read": 1, "write": 2, "admin": 3}
 def authorize(login, feed_id):
     """Fail closed: allowed only if GitHub reports the author's permission on this
     repository as at least the feed's min_permission (triage counts as read,
-    maintain as write)."""
+    maintain as write). feed_id is a feed, or "purge", "policy" or "sources"."""
     access = json.loads(ACCESS_PATH.read_text()).get(feed_id, {})
+    if access.get("enabled") is False:      # switched off for everyone, e.g. the policy editor
+        return False
     needed = PERMISSION_RANK.get(access.get("min_permission"), PERMISSION_RANK["admin"])
     if os.environ.get("EDL_TEST_PERMISSION") is not None:  # tests only
         have = os.environ["EDL_TEST_PERMISSION"]
@@ -472,6 +539,11 @@ class Rejected(Exception):
         self.label, self.message = label, message
 
 
+def plain(message):
+    """Text built from request values, safe to post in an issue comment (no mentions or markup)."""
+    return re.sub(r"[@`<>\[\]|*_#!]", "?", str(message))[:600]
+
+
 def parse_request(body, policy):
     if len(body) > MAX_BODY:
         raise Rejected("edl:rejected", "Request body is too large.")
@@ -486,6 +558,23 @@ def parse_request(body, policy):
         raise Rejected("edl:rejected", "Unsupported request format.")
     if req.get("action") == "purge":
         return {"action": "purge"}
+    if req.get("action") == "policy":
+        # A save from the policy editor. It names the version it was edited from, so two
+        # people editing at once cannot silently undo each other.
+        current = policy.data.get("version")
+        if req.get("base_version") != current:
+            raise Rejected("edl:rejected", f"The policy was not changed. It is at version {current} now, and this edit "
+                           "started from another version. Reload the console, open the editor again and repeat your changes.")
+        try:
+            return {"action": "policy", "data": policy_edit.check(req.get("policy"), policy.data, Policy)}
+        except policy_edit.PolicyError as e:
+            raise Rejected("edl:rejected", f"The policy was not changed. {plain(e)}")
+    if req.get("action") == "source":
+        # A change to the imported feeds or the ASN feeds.
+        try:
+            return {"action": "source", "op": req.get("op"), "data": src.clean(req.get("op"), req)}
+        except src.SourceError as e:
+            raise Rejected("edl:rejected", f"Nothing was changed. {plain(e)}")
 
     feed = policy.feeds.get(req.get("feed")) if isinstance(req.get("feed"), str) else None
     if not feed:
@@ -612,6 +701,13 @@ def checked_request(policy):
         if req["action"] == "purge":
             if not authorize(login, "purge"):
                 raise Rejected("edl:denied", f"@{login} is not authorized to purge stale entries. Nothing was changed.")
+        elif req["action"] == "policy":
+            if not authorize(login, "policy"):
+                raise Rejected("edl:denied", f"@{login} is not authorized to change the policy. Nothing was changed.")
+        elif req["action"] == "source":
+            if not authorize(login, "sources"):
+                raise Rejected("edl:denied", f"@{login} is not authorized to change the imported and ASN feeds. "
+                               "Nothing was changed.")
         elif not authorize(login, req["feed"]["id"]):
             raise Rejected("edl:denied",
                            f"@{login} is not authorized to change the **{req['feed']['label']}** feed. "
@@ -636,6 +732,14 @@ def cmd_apply(policy):
     if not checked:
         return
     number, login, req = checked
+    if req["action"] == "policy":
+        apply_policy(policy, number, login, req)      # GitHub only; storage is not touched
+        return
+    if req["action"] == "source":
+        store = get_store()
+        apply_source(store, policy, number, login, req)
+        publish_state(store, policy)
+        return
     if req["action"] == "edit":
         store = get_store()
         apply_edit(store, policy, number, login, req)
@@ -794,32 +898,294 @@ def build_state(store, policy):
             "feeds": feeds}
 
 
+def feed_base():
+    account = os.environ.get("AZURE_STORAGE_ACCOUNT")
+    return f"https://{account}.blob.core.windows.net/{os.environ['EDL_CONTAINER']}/" if account else ""
+
+
+def extend_state(store, policy, state):
+    """Add what the console's overview and the aggregator and ASN dialogs show: every
+    feed blob with its entry count, the source settings, and the stored trend."""
+    cfg = load_sources(store)
+    files = []
+    for feed in policy.data["feeds"]:
+        rows = state["feeds"].get(feed["id"], [])
+        for t in feed.get("targets") or [None]:
+            mine = [r for r in rows if t["id"] in r.get("directions", [])] if t else rows
+            files.append({"file": feed_location(feed["id"], t["id"] if t else None)[1], "kind": "console",
+                          "feed": feed["id"], "target": t["id"] if t else None, "entries": len(mine)})
+    for i in cfg["imports"]:
+        files.append({"file": src.import_file(i["name"]), "kind": "imported", "label": i.get("label") or i["url"],
+                      "entries": i.get("count", 0), "updated": i.get("last_ok"), "error": i.get("error", "")})
+    for a in cfg["asns"]:
+        files.append({"file": src.asn_file(a["asn"]), "kind": "asn", "label": a.get("label") or f"AS{a['asn']}",
+                      "entries": a.get("count", 0), "updated": a.get("last_ok"), "error": a.get("error", "")})
+    state["files"] = files
+    state["sources"] = src.listing(cfg)
+    state["trends"], state["trend_hours"] = record_metrics(store, {f["file"]: f["entries"] for f in files})
+    state["feed_base"] = feed_base()
+    state["policy_version"] = policy.data.get("version")
+
+
 def publish_state(store, policy):
-    """Commit the snapshot the console's viewer reads. Never fails the run."""
+    """Commit the snapshot the console reads. Never fails the run."""
     try:
         state = build_state(store, policy)
-        path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/contents/{STATE_PATH}"
+        extend_state(store, policy, state)
+        same = lambda d: {k: v for k, v in d.items() if k != "generated_at"}  # noqa: E731
         for _ in range(3):
-            status, cur = gh("GET", f"{path}?ref={STATE_BRANCH}")
-            sha = cur.get("sha") if status == 200 else None
-            if sha and cur.get("content"):
+            text, sha = repo_get(STATE_PATH, STATE_BRANCH)
+            if text:
                 try:
-                    if json.loads(base64.b64decode(cur["content"]))["feeds"] == state["feeds"]:
+                    if same(json.loads(text)) == same(state):
                         print("Feed snapshot unchanged.")
                         return
-                except (ValueError, KeyError):
+                except (ValueError, AttributeError):
                     pass
-            body = {"message": "Update feed snapshot", "branch": STATE_BRANCH,
-                    "content": base64.b64encode((json.dumps(state, indent=1) + "\n").encode()).decode()}
-            if sha:
-                body["sha"] = sha
-            status, _ = gh("PUT", path, body)
-            if status in (200, 201):
+            if repo_put(STATE_PATH, json.dumps(state, indent=1) + "\n", "Update feed snapshot", STATE_BRANCH, sha):
                 print("Feed snapshot published.")
                 return
-        print(f"::warning::Could not publish the feed snapshot to {STATE_BRANCH} (HTTP {status}).")
+        print(f"::warning::Could not publish the feed snapshot to {STATE_BRANCH}.")
     except Exception as e:  # the feed write already succeeded; the viewer is just stale
         print(f"::warning::Could not publish the feed snapshot: {e}")
+
+
+# --------------------------------------------------------------------------- stored feed metrics
+
+METRICS_KEEP = 400            # samples
+METRICS_QUIET_HOURS = 6       # a sample is stored at least this often even when nothing changes
+TREND_POINTS = 56
+
+
+def metrics_location():
+    return ledger_location()[0], os.environ.get("EDL_METRICS_BLOB") or "edl-metrics.json"
+
+
+def record_metrics(store, counts):
+    """Store each feed's entry count when it changed (or every six hours), and return
+    ({file: [counts, oldest first]}, hours covered) for the overview's trend."""
+    now = int(time.time())
+
+    def fn(text):
+        try:
+            samples = json.loads(text).get("samples", []) if text.strip() else []
+        except (ValueError, AttributeError):
+            samples = []
+        if not samples or samples[-1][1] != counts or now - samples[-1][0] >= METRICS_QUIET_HOURS * 3600:
+            samples = (samples + [[now, counts]])[-METRICS_KEEP:]
+        return json.dumps({"samples": samples}, separators=(",", ":")) + "\n", samples
+    samples = update_blob(store, *metrics_location(), fn, "application/json", must_exist=False)
+    step = max(1, len(samples) // TREND_POINTS)
+    picked = samples[::-1][::step][::-1]          # always ends on the newest sample
+    names = {n for _, c in picked for n in c}
+    span = round((picked[-1][0] - picked[0][0]) / 3600, 1) if len(picked) > 1 else 0
+    return {n: [c.get(n) for _, c in picked] for n in sorted(names)}, span
+
+
+# --------------------------------------------------------------------------- policy editor
+
+def keep_policy_version(data, saved_by, saved_at):
+    """Keep one version of the policy on the state branch, and list it in the index."""
+    version = int(data.get("version", 0))
+    path = f"{POLICY_HISTORY}/v{version:06d}.json"
+    if repo_get(path, STATE_BRANCH) == (None, None):
+        record = {"version": version, "saved_by": saved_by, "saved_at": saved_at, "policy": data}
+        repo_put(path, json.dumps(record, indent=1) + "\n", f"Keep policy version {version}", STATE_BRANCH)
+    for _ in range(3):
+        text, sha = repo_get(f"{POLICY_HISTORY}/index.json", STATE_BRANCH)
+        try:
+            index = json.loads(text) if text else []
+        except ValueError:
+            index = []
+        if any(r.get("version") == version for r in index):
+            return
+        index = sorted(index + [{"version": version, "saved_by": saved_by, "saved_at": saved_at}], key=lambda r: -r["version"])[:200]
+        if repo_put(f"{POLICY_HISTORY}/index.json", json.dumps(index, indent=1) + "\n", "Update policy history", STATE_BRANCH, sha):
+            return
+    print("::warning::Could not update the policy history index.")
+
+
+def apply_policy(policy, number, login, req):
+    """Commit a checked policy as the next version of docs/policy.json."""
+    old = policy.data
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    new = dict(req["data"])
+    new["version"] = int(old.get("version", 0)) + 1
+    new["updated_at"], new["updated_by"] = now, login
+    try:   # history is a convenience; the save itself must not depend on it
+        keep_policy_version(old, old.get("updated_by", "shipped with the console"), old.get("updated_at"))
+    except Exception as e:
+        print(f"::warning::Could not keep policy version {old.get('version')}: {e}")
+    text, sha = repo_get(POLICY_REPO_PATH)
+    try:   # this run's checkout can be older than the branch: never replace a version it has not seen
+        moved = text is not None and json.loads(text).get("version") != old.get("version")
+    except ValueError:
+        moved = False
+    if moved:
+        respond(number, "edl:rejected", "### Request refused\n\nThe policy was not changed: another version was saved "
+                "while this one was on its way. Reload the console, open the editor again and repeat your changes.", "not_planned")
+        return
+    if not repo_put(POLICY_REPO_PATH, json.dumps(new, indent=1) + "\n",
+                    f"Policy version {new['version']} (request #{number} by {login})", sha=sha):
+        respond(number, "edl:rejected", "### Request refused\n\nThe policy was not changed: the workflow could not commit "
+                f"`{POLICY_REPO_PATH}`. Either someone else saved at the same moment, or a branch protection rule "
+                "stops the workflow from pushing to the default branch. Nothing else was changed.", "not_planned")
+        return
+    try:
+        keep_policy_version(new, login, now)
+    except Exception as e:
+        print(f"::warning::Could not keep policy version {new['version']}: {e}")
+    if not os.environ.get("EDL_REPO_DIR"):
+        # A push made with the workflow's own token may not start a Pages build by itself.
+        status, _ = gh("POST", f"/repos/{os.environ['GITHUB_REPOSITORY']}/pages/builds")
+        if status not in (200, 201):
+            print("::notice::Could not ask Pages to rebuild; the published policy.json updates with the next build.")
+    what = policy_edit.summary(old, new)
+    lines = [f"### Policy version {new['version']} is active", "", f"- **Saved by:** @{login}",
+             f"- **Replaces:** version {what['from_version']}",
+             f"- **Never-block ranges added:** {len(what['protected_added'])}",
+             f"- **Never-block ranges removed:** {len(what['protected_removed'])}"]
+    if what["settings_changed"]:
+        lines.append("- **Also changed:** " + ", ".join(what["settings_changed"]))
+    for title, values in (("Added", what["protected_added"]), ("Removed", what["protected_removed"])):
+        if values:
+            lines += ["", f"**{title}**", "", "```", *values, "```"]
+    lines += ["", "Requests are checked against the new version from now on. Earlier versions are kept on the "
+              f"`{STATE_BRANCH}` branch under `{POLICY_HISTORY}/`."]
+    respond(number, "edl:applied", "\n".join(lines), "completed")
+    print(f"Policy version {new['version']} committed.")
+
+
+# --------------------------------------------------------------------------- imported and ASN feeds
+
+def sources_location():
+    return ledger_location()[0], os.environ.get("EDL_SOURCES_BLOB") or "edl-sources.json"
+
+
+def load_sources(store):
+    return src.parse(store.read(*sources_location())[0])
+
+
+def change_sources(store, fn):
+    """Read-modify-write of the source settings; fn edits them in place."""
+    def wrapped(text):
+        cfg = src.parse(text)
+        result = fn(cfg)
+        return json.dumps(cfg, indent=1) + "\n", result
+    return update_blob(store, *sources_location(), wrapped, "application/json", must_exist=False)
+
+
+def write_feed(store, name, entries):
+    """Replace an imported or ASN feed blob. These blobs are created here, unlike the
+    console's own feeds: their names come from the settings, not from someone's typing
+    in a repository variable."""
+    container, text = os.environ["EDL_CONTAINER"], "".join(e + "\n" for e in entries)
+    if store.read(container, name)[0] is None:
+        try:
+            store.write(container, name, text, None, "text/plain; charset=utf-8")
+            return
+        except Conflict:
+            pass
+    update_blob(store, container, name, lambda _old: (text, None), "text/plain; charset=utf-8", must_exist=False)
+
+
+def refresh_sources(store, policy, imports, asns, daily=False):
+    """Fetch the named imported feeds and rebuild the named ASN feeds, write the blobs
+    and record the outcome on each source. A source that could not be fetched keeps its
+    last good blob."""
+    cfg = load_sources(store)
+    done_imports, done_asns = {}, {}
+    for imp in cfg["imports"]:
+        if imp["name"] not in imports:
+            continue
+        entries, res = src.fetch_import(imp, policy)
+        if entries is not None:
+            write_feed(store, src.import_file(imp["name"]), entries)
+        done_imports[imp["name"]] = (imp["url"], res)
+        print(f"Imported feed {src.import_file(imp['name'])}: " + (res["error"] or f"{res['count']} entries."))
+    todo = [a for a in cfg["asns"] if a["asn"] in asns]
+    if todo:
+        with tempfile.TemporaryDirectory() as folder:
+            built = src.build_asns(todo, policy, folder)
+        for asn, (entries, res) in built.items():
+            if entries is not None:
+                write_feed(store, src.asn_file(asn), entries)
+            done_asns[asn] = res
+            print(f"ASN feed {src.asn_file(asn)}: " + (res["error"] or f"{res['count']} blocks ({res['registry']})."))
+
+    def fn(c):
+        for i in c["imports"]:
+            # Only if it is still the same source: it may have been removed and added again meanwhile.
+            if i["name"] in done_imports and i["url"] == done_imports[i["name"]][0]:
+                i.update(done_imports[i["name"]][1])
+        for a in c["asns"]:
+            if a["asn"] in done_asns:
+                a.update(done_asns[a["asn"]])
+        if daily:
+            c["asn_last_run"] = src.stamp()
+    if done_imports or done_asns or daily:
+        change_sources(store, fn)
+    return done_imports, done_asns
+
+
+def refresh_due(store, policy):
+    """Called by the scheduled run: whatever has reached its interval or daily time."""
+    cfg = load_sources(store)
+    asns, daily = src.asns_due(cfg)
+    imports = src.imports_due(cfg)
+    if imports or asns:
+        refresh_sources(store, policy, imports, asns, daily)
+
+
+def outcome(res, what):
+    if res["error"]:
+        return f"- **Not updated:** {plain(res['error'])}"
+    left = sum(res.get("skipped", {}).values())
+    return f"- **{what}:** {res['count']}" + (f" ({left} left out)" if left else "")
+
+
+def apply_source(store, policy, number, login, req):
+    """Apply one change to the imported or ASN feeds, and fetch what it concerns."""
+    op, data = req["op"], req["data"]
+    taken = {v for k, v in os.environ.items() if k.startswith("EDL_BLOB_")}
+    try:
+        what = change_sources(store, lambda cfg: src.apply(cfg, op, data, login, taken))
+    except src.SourceError as e:
+        respond(number, "edl:rejected", f"### Request refused\n\nNothing was changed. {plain(e)}", "not_planned")
+        return
+    container = os.environ["EDL_CONTAINER"]
+    lines = ["", f"- **Requested by:** @{login}"]
+    if op in ("import-add", "import-refresh"):
+        res = refresh_sources(store, policy, [data["name"]], [])[0][data["name"]][1]
+        if op == "import-add" and res["error"]:
+            write_feed(store, what["file"], []) if store.read(container, what["file"])[0] is None else None
+        head = f"### Importing `{what['file']}`" if op == "import-add" else f"### `{what['file']}` fetched"
+        if op == "import-add":
+            lines += [f"- **From:** `{plain(what['url'])}`", f"- **Fetched every:** {what['interval'] // 60} h",
+                      f"- **Never-block screening:** {'on' if what['screen'] else 'off'}"]
+        lines.append(outcome(res, "Entries"))
+    elif op == "asn-add":
+        res = refresh_sources(store, policy, [], [data["asn"]])[1][data["asn"]]
+        if res["error"] and store.read(container, what["file"])[0] is None:
+            write_feed(store, what["file"], [])
+        head = f"### Following AS{what['asn']} as `{what['file']}`"
+        lines += [f"- **Never-block screening:** {'on' if what['screen'] else 'off'}", outcome(res, "Address blocks")]
+    elif op == "asn-refresh":
+        cfg = load_sources(store)
+        done = refresh_sources(store, policy, [], [a["asn"] for a in cfg["asns"]], daily=True)[1]
+        head = "### ASN feeds rebuilt"
+        lines += [f"- **AS{asn}:** " + (plain(res["error"]) if res["error"] else f"{res['count']} blocks") for asn, res in done.items()]
+        if not done:
+            lines.append("- No AS numbers are followed, so there was nothing to rebuild.")
+    elif op in ("import-remove", "asn-remove"):
+        store.delete(container, what["file"])
+        head = f"### `{what['file']}` removed"
+        lines.append("- The blob was deleted; a firewall still fetching it now gets \"not found\".")
+    else:
+        head = f"### ASN feeds are rebuilt daily at {what['time']} UTC"
+        lines.append("- The rebuild happens on the first scheduled run at or after that time.")
+    respond(number, "edl:applied", "\n".join([head] + lines), "completed")
+    print(f"Source change applied: {op}.")
 
 
 def prune(store, policy):
@@ -883,6 +1249,10 @@ def cmd_prune(policy):
         print("Nothing to prune.")
     for feed_id, values in removed.items():
         print(f"Pruned {len(values)} expired entr{'y' if len(values) == 1 else 'ies'} from {feed_id}.")
+    try:
+        refresh_due(store, policy)
+    except Exception as e:  # expiry is done; do not fail the run over a feed that could not be fetched
+        print(f"::warning::Refreshing the imported and ASN feeds failed: {e}")
     publish_state(store, policy)
 
 

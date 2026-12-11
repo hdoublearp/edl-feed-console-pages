@@ -44,6 +44,9 @@
 
   /* ---------- Material dropdown built over a native <select> ---------- */
   function enhanceSelect(select, options) {
+    // Called again when the policy changes: drop the earlier dropdown first.
+    if (select.nextElementSibling && select.nextElementSibling.classList.contains('select')) select.nextElementSibling.remove();
+    select.textContent = '';
     select.hidden = true;
     const wrap = el('div', 'select');
     const btn = el('button', 'select__btn');
@@ -318,6 +321,12 @@
     runValidation();
   }
 
+  // The issue body of a request: the marker, one readable line, and the JSON the workflow reads.
+  function requestBody(summary, payload, compact) {
+    return [policy.marker, summary, '', '```json', compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 1), '```', '',
+      '_Submitted from the EDL Feed Console and processed automatically; edits after creation are ignored._'].join('\n');
+  }
+
   /* ---------- Purge stale ---------- */
   function purgeRequest() {
     const title = '[EDL] Purge stale entries';
@@ -394,7 +403,61 @@
     return fetch('https://api.github.com' + path, {
       method: opts.method || 'GET', headers, cache: 'no-store',
       body: opts.body ? JSON.stringify(opts.body) : undefined,
+    }).then((res) => {
+      const left = res.headers.get('x-ratelimit-remaining');
+      if (left != null) budget = { left: Number(left), of: Number(res.headers.get('x-ratelimit-limit')) || null };
+      return res;
     });
+  }
+
+  // A file in the repository, as JSON. branch '' is the default branch. Returns
+  // { ok, status, data }; a missing file is { ok: false, status: 404 }.
+  async function repoJson(path, branch) {
+    try {
+      const res = await api('/repos/' + policy.repo + '/contents/' + path + (branch ? '?ref=' + branch : ''), { accept: 'application/vnd.github.raw+json' });
+      if (!res.ok) return { ok: false, status: res.status };
+      return { ok: true, status: 200, data: await res.json() };
+    } catch (e) { return { ok: false, status: 0 }; }
+  }
+
+  /* ---------- What the connected account may do ---------- */
+  // Read from GitHub: the account's permission on the repository against the minimum
+  // .github/edl/access.json asks for. This only decides what the page offers; the
+  // workflow checks every request again.
+  const RANK = { none: 0, read: 1, write: 2, admin: 3 };
+  let budget = null;
+  let me = { rank: 0, role: '', need: { policy: 'admin', sources: 'write' }, can: {} };
+
+  async function loadAccess() {
+    me = { rank: 0, role: '', need: { policy: 'admin', sources: 'write' }, can: {} };
+    if (token) {
+      try {
+        const res = await api('/repos/' + policy.repo);
+        if (res.ok) {
+          const p = (await res.json()).permissions || {};
+          me.role = p.admin ? 'admin' : (p.push || p.maintain) ? 'write' : 'read';
+          me.rank = RANK[me.role];
+        }
+      } catch (e) { /* offline: offer nothing that needs a permission */ }
+      const access = await repoJson('.github/edl/access.json', '');
+      if (access.ok) {
+        ['policy', 'sources'].forEach((k) => {
+          const rule = access.data[k] || {};
+          // As the workflow does: anything unclear means admin only, "none" still needs repository access.
+          me.need[k] = rule.enabled === false ? 'off' : rule.min_permission === 'none' ? 'read' : RANK[rule.min_permission] ? rule.min_permission : 'admin';
+        });
+      }
+    }
+    const may = (k) => me.need[k] !== 'off' && me.rank >= RANK[me.need[k]];
+    me.can = { policy: may('policy'), sources: may('sources') };
+    showAccess();
+  }
+
+  function showAccess() {
+    // Whoever may change the policy gets the editor: on hovering the version pill, and from the policy card.
+    $('policyStatus').disabled = !me.can.policy;
+    $('policyStatus').classList.toggle('status--edit', !!me.can.policy);
+    $('polEditBtn').hidden = !me.can.policy;
   }
 
   function showConnection() {
@@ -407,6 +470,7 @@
       ? 'The request is submitted as @' + (login || 'you') + ' and applied automatically; the result appears here.'
       : 'Not connected: GitHub opens in a new tab with the request filled in, and you press Create there. Connect GitHub to skip that step.';
     $('purgeSubmit').textContent = on ? 'Purge now' : 'Open GitHub to purge';
+    $('ovConnect').hidden = on;
   }
 
   // The token is valid but GitHub will not show it the repository: say which setting is the likely cause.
@@ -443,6 +507,15 @@
     showConnection();
     $('connectDialog').close();
     snack('Connected' + (login ? ' as @' + login : '') + '. Requests now submit automatically.');
+    afterConnection();
+  }
+
+  // Everything that depends on who is connected: what they may do, the policy as it is
+  // in the repository right now, and the overview.
+  async function afterConnection() {
+    await loadAccess();
+    if (token) await refreshPolicy();
+    if (view === 'overview') startOverview();
   }
 
   function disconnect() {
@@ -450,6 +523,9 @@
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* nothing stored */ }
     $('connectStatus').textContent = 'Disconnected. The token was removed from this browser.';
     showConnection();
+    snapshot = null; ov.issues = null; ov.run = null;
+    loadAccess();
+    if (view === 'overview') startOverview();
   }
 
   async function restoreConnection() {
@@ -460,6 +536,7 @@
       if (user.ok) login = (await user.json()).login;
     } catch (e) { /* offline; keep the token and try on use */ }
     showConnection();
+    afterConnection();
   }
 
   /* ---------- Submitting a request and following it ---------- */
@@ -476,14 +553,15 @@
 
   // Creates the request issue as the connected user and waits for the workflow's verdict.
   // Without a connection it falls back to opening the prefilled issue for a manual Create.
-  async function sendRequest(title, body, fallbackUrl, onApplied) {
+  async function sendRequest(title, body, fallbackUrl, onApplied, stepNames) {
     if (!token) {
+      if (!fallbackUrl) { $('connectDialog').showModal(); snack('Connect GitHub first.'); return; }
       if (fallbackUrl.length > MAX_URL) { snack('Connect GitHub to submit a request this large.'); return; }
       window.open(fallbackUrl, '_blank', 'noopener');
       snack('GitHub opened in a new tab. Press Create there to send the request.');
       return;
     }
-    const steps = ['Submitting request', 'Workflow authorizing and validating', 'Writing to storage', 'Done'];
+    const steps = stepNames || ['Submitting request', 'Workflow authorizing and validating', 'Writing to storage', 'Done'];
     const result = $('progressResult');
     const link = $('progressLink');
     result.hidden = true; result.classList.remove('is-bad'); link.hidden = true;
@@ -513,6 +591,7 @@
       } catch (e) { /* transient; keep polling */ }
     }
     if (!closed) { fail(2, 'No result after 12 minutes. Open the request to see the workflow run.'); return; }
+    ov.issues = null;                 // the overview's request list is out of date now
 
     let comment = '';
     try {
@@ -690,12 +769,9 @@
 
   async function loadViewer() {
     $('viewerMeta').textContent = 'Loading…';
-    try {
-      const res = await api('/repos/' + policy.repo + '/contents/state.json?ref=edl-state', { accept: 'application/vnd.github.raw+json' });
-      if (res.status === 404) { viewer.state = null; $('viewerMeta').textContent = 'No snapshot yet'; }
-      else if (!res.ok) { viewer.state = null; $('viewerMeta').textContent = 'Could not load (HTTP ' + res.status + '); the token needs Contents: Read-only'; }
-      else { viewer.state = await res.json(); $('viewerMeta').textContent = 'Feeds last changed ' + fmtDate(viewer.state.generated_at) + ' UTC'; }
-    } catch (e) { viewer.state = null; $('viewerMeta').textContent = 'Could not reach api.github.com'; }
+    const res = await loadSnapshot();
+    viewer.state = res.ok ? snapshot : null;
+    $('viewerMeta').textContent = res.ok ? 'Feeds last changed ' + fmtDate(snapshot.generated_at) + ' UTC' : res.message;
     loadRows();
     renderViewer();
   }
@@ -747,30 +823,779 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
+  /* ---------- The snapshot the workflows publish ---------- */
+  // state.json on the edl-state branch: every feed's rows, the feed files with their
+  // counts, the imported and ASN feed settings, and the stored trend. The overview, the
+  // IOC viewer and both source dialogs read this one file.
+  let snapshot = null;
+
+  async function loadSnapshot() {
+    if (!token) return { ok: false, message: 'Connect GitHub to load this' };
+    const res = await repoJson('state.json', 'edl-state');
+    if (res.ok) { snapshot = res.data; return { ok: true }; }
+    snapshot = null;
+    return { ok: false, status: res.status, message: res.status === 404 ? 'No snapshot yet'
+      : res.status ? 'Could not load (HTTP ' + res.status + '); the token needs Contents: Read-only' : 'Could not reach api.github.com' };
+  }
+
+  const fmtWhen = (iso) => (iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : '');
+
+  /* ---------- Feed aggregator and BGP ASN ---------- */
+  // Both dialogs show the same thing: feeds the scheduled workflow keeps up to date by
+  // itself. The page only sends a change as a request; the workflow applies it, fetches
+  // what it concerns, and publishes a new snapshot.
+  const src = { data: null };
+  const NO_SOURCES = { imports: [], asns: [], asn_time: '00:00', asn_last_run: null, asn_next_run: null };
+  const fmtEvery = (m) => (m % 1440 === 0 ? m / 1440 + (m === 1440 ? ' day' : ' days') : m % 60 === 0 ? m / 60 + (m === 60 ? ' hour' : ' hours') : m + ' min');
+  const SKIP_WORDS = { protected: 'on the never-block policy', ipv6_disabled: 'IPv6 (not enabled)', syntax: 'not an IP or CIDR', too_many: 'over the size limit' };
+
+  function feedUrl(file) {
+    return ((snapshot && snapshot.feed_base) || '') + file;
+  }
+
+  function leftOutCell(skipped) {
+    const keys = Object.keys(skipped || {});
+    const td = el('td', 'n', String(keys.reduce((n, k) => n + skipped[k], 0)));
+    if (keys.length) td.title = keys.map((k) => skipped[k] + ' ' + (SKIP_WORDS[k] || k)).join('\n');
+    return td;
+  }
+
+  function statusCell(item) {
+    const td = el('td');
+    const pill = item.busy ? el('span', 'pill pill--busy', 'Waiting') : item.error ? el('span', 'pill pill--bad', 'Problem') : el('span', 'pill pill--ok', 'Up to date');
+    if (item.error) pill.title = item.error;
+    td.appendChild(pill);
+    return td;
+  }
+
+  function fileCell(file, title) {
+    const td = el('td', 'file');
+    const base = snapshot && snapshot.feed_base;
+    if (!/^https:\/\//.test(base || '')) { td.textContent = file; return td; }
+    const a = el('a', null, file);
+    a.href = base + encodeURIComponent(file);
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.title = title || 'Open the list (works only from an address your storage account admits)';
+    td.appendChild(a);
+    return td;
+  }
+
+  function rowButton(text, title, cls, fn) {
+    const b = el('button', 'rowbtn' + (cls ? ' ' + cls : ''), text);
+    b.type = 'button';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  async function copyUrl(file) {
+    const url = feedUrl(file);
+    try { await navigator.clipboard.writeText(url); snack('Copied ' + url); } catch (e) { snack(url); }
+  }
+
+  function renderSources() {
+    const d = src.data || NO_SOURCES;
+    const can = !!me.can.sources;
+    const agg = $('aggBody');
+    agg.textContent = '';
+    d.imports.forEach((i) => {
+      const tr = document.createElement('tr');
+      const url = el('td', 'url', i.url);
+      url.title = i.url + (i.label ? '\n' + i.label : '');
+      const acts = el('td', 'acts');
+      acts.append(rowButton('⧉', 'Copy the address the firewall fetches', '', () => copyUrl(i.file)));
+      if (can) {
+        acts.append(rowButton('↻', 'Fetch now', '', () => changeSources('Fetch ' + i.file + ' now', { op: 'import-refresh', name: i.name })),
+          rowButton('✕', 'Stop importing and delete the file', 'rowbtn--del', () => {
+            if (confirm('Stop importing ' + i.file + '? The file is deleted and the firewall will get "not found" for it.')) changeSources('Stop importing ' + i.file, { op: 'import-remove', name: i.name });
+          }));
+      }
+      tr.append(fileCell(i.file), url, el('td', null, fmtEvery(i.interval)), el('td', 'n', String(i.count)), leftOutCell(i.skipped),
+        el('td', null, i.last_ok ? fmtDate(i.last_ok) : 'never'), statusCell(i), acts);
+      agg.appendChild(tr);
+      if (i.error) {
+        const why = document.createElement('tr');
+        const td = el('td', 'why', i.error);
+        td.colSpan = 8;
+        why.appendChild(td);
+        agg.appendChild(why);
+      }
+    });
+    $('aggEmpty').hidden = d.imports.length > 0;
+    $('aggMeta').textContent = d.imports.length + (d.imports.length === 1 ? ' feed' : ' feeds');
+    const who = can ? '' : !token ? ' Connect GitHub to change this list.' : me.need.sources === 'off' ? ' Changing this list is switched off in access.json.'
+      : ' Changing this list needs ' + me.need.sources + ' access to ' + policy.repo + '.';
+    $('aggNote').textContent = 'The firewall fetches these at ' + feedUrl('<name>.txt') + '. The scheduled workflow runs once an hour, so one hour is the shortest interval. ' +
+      'If a fetch fails, the last good copy stays in place. Times are UTC.' + who;
+    $('aggAdd').disabled = !can;
+
+    const asn = $('asnBody');
+    asn.textContent = '';
+    d.asns.forEach((a) => {
+      const tr = document.createElement('tr');
+      const note = el('td', 'note', a.label || '');
+      note.title = a.label || '';
+      const acts = el('td', 'acts');
+      acts.append(rowButton('⧉', 'Copy the address the firewall fetches', '', () => copyUrl(a.file)));
+      if (can) {
+        acts.append(rowButton('✕', 'Stop following and delete the file', 'rowbtn--del', () => {
+          if (confirm('Stop following AS' + a.asn + '? ' + a.file + ' is deleted and the firewall will get "not found" for it.')) changeSources('Stop following AS' + a.asn, { op: 'asn-remove', asn: a.asn });
+        }));
+      }
+      tr.append(fileCell(a.file), el('td', 'n', 'AS' + a.asn), note, el('td', null, (a.registry || '').toUpperCase()), el('td', 'n', String(a.count)),
+        leftOutCell(a.skipped), el('td', null, a.last_ok ? fmtDate(a.last_ok) : 'never'), statusCell(a), acts);
+      asn.appendChild(tr);
+      if (a.error) {
+        const why = document.createElement('tr');
+        const td = el('td', 'why', a.error);
+        td.colSpan = 9;
+        why.appendChild(td);
+        asn.appendChild(why);
+      }
+    });
+    $('asnEmpty').hidden = d.asns.length > 0;
+    $('asnMeta').textContent = d.asns.length + (d.asns.length === 1 ? ' AS number' : ' AS numbers');
+    if (document.activeElement !== $('asnTime')) $('asnTime').value = d.asn_time;
+    $('asnNote').textContent = 'Rebuilt every day by the first scheduled run at or after ' + d.asn_time + ' UTC' +
+      (d.asn_last_run ? '; last rebuilt ' + fmtWhen(d.asn_last_run) : '') +
+      '. The firewall fetches these at ' + feedUrl('as<number>.txt') + '.' + who;
+    $('asnAdd').disabled = !can;
+    $('asnTimeSave').disabled = !can;
+    $('asnRebuild').disabled = !can || !d.asns.length;
+  }
+
+  async function loadSources() {
+    const res = await loadSnapshot();
+    src.data = (snapshot && snapshot.sources) || null;
+    renderSources();
+    const problem = res.ok || res.status === 404 ? '' : res.message;
+    ['aggError', 'asnError'].forEach((id) => { $(id).textContent = problem; $(id).hidden = !problem; });
+  }
+
+  // Send one change to the imported or ASN feeds and show the new list when the workflow is done.
+  function changeSources(title, payload, onApplied) {
+    $('aggError').hidden = true;
+    $('asnError').hidden = true;
+    const request = Object.assign({ v: 1, action: 'source' }, payload);
+    sendRequest('[EDL] ' + title, requestBody('**Action:** ' + title.replace(/[*_`\[\]<>|]/g, ' '), request), null,
+      () => { loadSources(); if (onApplied) onApplied(); },
+      ['Submitting request', 'Workflow authorizing and checking', 'Fetching and writing to storage', 'Done']);
+  }
+
+  function openSources(dialogId) {
+    if (!token) { $('connectDialog').showModal(); snack('Connect GitHub to load the feed list.'); return; }
+    renderSources();
+    $(dialogId).showModal();
+    loadSources();
+  }
+
+  function addImport() {
+    const name = $('aggName').value.trim().toLowerCase(), url = $('aggUrl').value.trim();
+    const problem = !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name) ? 'The name may use lower-case letters, digits and hyphens (at most 40); my-feed becomes my-feed.txt.'
+      : !/^https?:\/\/\S+$/.test(url) ? 'Give the address of the list, starting with https:// or http://.' : '';
+    $('aggError').textContent = problem;
+    $('aggError').hidden = !problem;
+    if (problem) return;
+    changeSources('Import ' + name + '.txt', { op: 'import-add', name, url, interval: Number($('aggInterval').value), screen: $('aggScreen').checked },
+      () => { $('aggName').value = ''; $('aggUrl').value = ''; });
+  }
+
+  function addAsn() {
+    const m = /^(?:as)?\s*(\d{1,10})$/i.exec($('asnNumber').value.trim());
+    $('asnError').textContent = 'Give an AS number, such as AS64500.';
+    $('asnError').hidden = !!m;
+    if (!m) return;
+    changeSources('Follow AS' + Number(m[1]), { op: 'asn-add', asn: Number(m[1]), label: $('asnLabel').value.trim(), screen: $('asnScreen').checked },
+      () => { $('asnNumber').value = ''; $('asnLabel').value = ''; });
+  }
+
+  /* ---------- Views: Overview and Blocking ---------- */
+  const VIEWS = { overview: 'viewOverview', blocking: 'viewBlocking' };
+  let view = null;
+
+  function showView(name) {
+    if (!VIEWS[name]) name = 'overview';
+    if (name === view) return;
+    view = name;
+    // Un-hiding a view restarts the cards' entrance animation (see app.css).
+    Object.keys(VIEWS).forEach((k) => { $(VIEWS[k]).hidden = k !== name; });
+    document.querySelectorAll('.btn--nav').forEach((b) => {
+      if (b.dataset.view === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    });
+    if (location.hash.slice(1) !== name) history.replaceState(null, '', '#' + name);
+    window.scrollTo(0, 0);
+    if (name === 'overview') startOverview(); else stopOverview();
+  }
+
+  /* ---------- Overview ---------- */
+  // There is no server to ask: the figures come from the snapshot the workflows publish
+  // and the request list from the repository's issues. Both are read through the
+  // connected account, the snapshot once a minute and the requests every 30 seconds,
+  // and only while this view is on screen and the tab is visible. Nothing is stored.
+  const ov = { timer: null, liveTimer: null, paused: false, data: null, issues: null, seen: null, run: null, runChecked: false };
+  const fmtN = (n) => Number(n || 0).toLocaleString('en-US');
+
+  function fmtSpan(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+    return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
+  }
+
+  function setNum(id, value) {
+    const n = $(id);
+    const text = String(value);
+    if (n.textContent === text) return;
+    const first = n.textContent === '–';
+    n.textContent = text;
+    if (first) return;
+    n.classList.remove('is-bumped');
+    void n.offsetWidth;            // restart the animation
+    n.classList.add('is-bumped');
+  }
+
+  function spark(values, kind) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'spark spark--' + kind);
+    svg.setAttribute('viewBox', '0 0 96 22');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const pts = values.filter((v) => v != null);
+    if (pts.length < 2) return svg;
+    const max = Math.max.apply(null, pts), min = Math.min.apply(null, pts);
+    const line = document.createElementNS(ns, 'polyline');
+    line.setAttribute('points', pts.map((v, i) => (i * 96 / (pts.length - 1)).toFixed(1) + ',' +
+      (max === min ? 11 : 20 - (v - min) * 18 / (max - min)).toFixed(1)).join(' '));
+    svg.appendChild(line);
+    const t = document.createElementNS(ns, 'title');
+    t.textContent = 'From ' + fmtN(pts[0]) + ' to ' + fmtN(pts[pts.length - 1]) + ' entries (lowest ' + fmtN(min) + ', highest ' + fmtN(max) + ')';
+    svg.appendChild(t);
+    return svg;
+  }
+
+  function pill(kind, text) { return el('span', 'pill pill--' + kind, text); }
+
+
+  // One record per feed file, worked out from the snapshot's rows.
+  function feedStats() {
+    const s = snapshot || { feeds: {} };
+    const now = Date.now(), day = now + 86400000;
+    const listed = s.files || policy.feeds.reduce((out, f) => out.concat((f.targets || [null]).map((t) => (
+      { file: f.id + (t ? t.id : '') + '.txt', kind: 'console', feed: f.id, target: t ? t.id : null }))), []);
+    return listed.map((f) => {
+      if (f.kind !== 'console') return Object.assign({ expires: false, trend: (s.trends || {})[f.file] }, f);
+      const feed = policy.feeds.find((p) => p.id === f.feed) || { label: f.feed, ttl: false };
+      const target = (feed.targets || []).find((t) => t.id === f.target);
+      const rows = ((s.feeds || {})[f.feed] || []).filter((r) => !f.target || (r.directions || []).includes(f.target));
+      const out = { file: f.file, kind: 'console', label: feed.label + (target ? ' · ' + target.label : ''), expires: !!feed.ttl,
+        entries: rows.length, pending: 0, expired: 0, expiring_24h: 0, untracked: 0, next_expiry: null, updated: null, trend: (s.trends || {})[f.file] };
+      rows.forEach((r) => {
+        if (!r.tracked) out.untracked++;
+        if (r.added_at && (!out.updated || r.added_at > out.updated)) out.updated = r.added_at;
+        if (!feed.ttl || !r.expires_at) return;
+        const at = new Date(r.expires_at).getTime();
+        if (at <= now) { out.expired++; return; }
+        out.pending++;
+        if (at <= day) out.expiring_24h++;
+        if (!out.next_expiry || r.expires_at < out.next_expiry) out.next_expiry = r.expires_at;
+      });
+      return out;
+    });
+  }
+
+  function renderFeeds(feeds) {
+    const body = $('ovFeeds');
+    body.textContent = '';
+    $('ovFetchHead').hidden = true;        // the storage account serves the feeds; the console never sees a fetch
+    $('ovFetchByHead').hidden = true;
+    const now = Date.now();
+    feeds.forEach((f) => {
+      const tr = document.createElement('tr');
+      if (f.error) { tr.className = 'has-error'; tr.title = f.error; }
+      const kind = el('td');
+      kind.appendChild(pill(f.kind, { console: 'Console', imported: 'Imported', asn: 'ASN' }[f.kind] || f.kind));
+      const pending = f.expires ? el('td', f.expired ? 'warnish' : 'n', fmtN(f.pending) + (f.expired ? ' · ' + fmtN(f.expired) + ' due' : '')) : el('td', 'dim', '—');
+      if (f.expires) pending.title = fmtN(f.expiring_24h) + ' in the next 24 hours' + (f.untracked ? '; ' + fmtN(f.untracked) + ' added by hand never expire' : '');
+      const next = el('td', null, f.next_expiry ? 'in ' + fmtSpan((new Date(f.next_expiry) - now) / 1000) : '');
+      if (f.next_expiry) next.title = fmtWhen(f.next_expiry);
+      const trend = el('td');
+      trend.appendChild(spark(f.trend || [], f.kind));
+      tr.append(fileCell(f.file, f.label), kind, el('td', 'n', fmtN(f.entries)), pending, next, el('td', null, f.updated ? fmtDate(f.updated) : ''), trend);
+      body.appendChild(tr);
+    });
+    const problems = feeds.filter((f) => f.error).length;
+    $('ovFeedsMeta').textContent = problems ? problems + (problems === 1 ? ' feed has' : ' feeds have') + ' a problem' : '';
+    const hours = (snapshot && snapshot.trend_hours) || 0;
+    $('ovFeedsNote').textContent = 'Pending expiration counts entries that will be removed when their block duration ends; the hourly workflow removes them. ' +
+      'The trend is the number of entries over the last ' + (hours >= 48 ? Math.round(hours / 24) + ' days' : Math.max(1, Math.round(hours)) + ' hours') +
+      ', stored whenever a count changes and at least every six hours. Times are UTC.';
+  }
+
+  function renderServer() {
+    const dl = $('ovServer');
+    dl.textContent = '';
+    const row = (k, v) => { if (v == null || v === '') return; dl.append(el('dt', null, k), el('dd', null, String(v))); };
+    row('Edition', 'GitHub Pages and Actions');
+    row('Repository', policy.repo);
+    row('This page', location.origin + location.pathname);
+    row('Connected as', token ? (login ? '@' + login : 'a GitHub token') + (me.role ? ' · ' + me.role + ' access' : '') : 'not connected');
+    row('Policy', 'version ' + policy.version + (policy.updated_by ? ', saved by ' + policy.updated_by + ' ' + fmtDate(policy.updated_at) : ''));
+    row('Policy changes need', me.need.policy === 'off' ? 'a commit (the editor is switched off)' : me.need.policy + ' access');
+    row('Snapshot last changed', snapshot ? fmtWhen(snapshot.generated_at) : '');
+    if (ov.run) row('Last scheduled run', fmtWhen(ov.run.at) + ' · ' + ov.run.result);
+    row('Expiry and feed refresh', 'every hour, by the scheduled workflow');
+    row('Feeds served from', snapshot && snapshot.feed_base ? snapshot.feed_base : '');
+    if (budget && budget.of) row('GitHub API budget', fmtN(budget.left) + ' of ' + fmtN(budget.of) + ' requests left this hour');
+  }
+
+  const OUTCOMES = { 'edl:applied': ['ok', 'Applied'], 'edl:edited': ['ok', 'Edited'], 'edl:purged': ['ok', 'Purged'],
+    'edl:rejected': ['bad', 'Refused'], 'edl:denied': ['bad', 'Denied'] };
+
+  function requestKind(title) {
+    const t = title.replace(/^\[EDL\]\s*/, '');
+    if (/^Policy\b/.test(t)) return ['pol', 'Policy'];
+    if (/^(Import|Fetch|Stop importing)\b/.test(t)) return ['imported', 'Aggregator'];
+    if (/^(Follow|Stop following|Rebuild|ASN)\b/.test(t)) return ['asn', 'ASN'];
+    if (/^Edit\b/.test(t)) return ['console', 'Edit'];
+    if (/^Purge\b/.test(t)) return ['console', 'Purge'];
+    return ['console', 'Block'];
+  }
+
+  // The request list, the accounts behind it and the 24-hour bars: all from one list of issues.
+  function renderLive() {
+    const issues = ov.issues || [];
+    const now = Date.now();
+    const recent = issues.filter((i) => now - new Date(i.created_at) < 86400000);
+    const people = new Map();
+    issues.forEach((i) => { if (!people.has(i.user)) people.set(i.user, i); });       // newest first
+    const active = new Set(recent.map((i) => i.user));
+    if (login) active.add(login);
+
+    setNum('tSessions', token ? fmtN(active.size) : '–');
+    $('tSessionsSub').textContent = token ? 'sent a request in 24 hours, or connected here' : 'connect to see';
+    const list = $('ovSessions');
+    list.textContent = '';
+    if (login) {
+      const li = document.createElement('li');
+      const mine = people.get(login);
+      li.append(el('span', null, '@' + login), el('small', null, 'connected in this browser' + (me.role ? ' · ' + me.role : '') +
+        (mine ? ' · last request ' + fmtSpan((now - new Date(mine.created_at)) / 1000) + ' ago' : '')));
+      list.appendChild(li);
+    }
+    people.forEach((i, user) => {
+      if (user === login) return;
+      const li = document.createElement('li');
+      li.append(el('span', null, '@' + user), el('small', null, 'last request ' + fmtSpan((now - new Date(i.created_at)) / 1000) + ' ago'));
+      list.appendChild(li);
+    });
+    $('ovSessEmpty').hidden = list.children.length > 0;
+    $('ovSessEmptyText').textContent = token ? 'No requests yet.' : 'Connect GitHub to see who has been using the console.';
+    $('ovSessMeta').textContent = token ? fmtN(active.size) + (active.size === 1 ? ' account' : ' accounts') + ' in 24 hours' : '';
+    $('ovSessNote').textContent = 'A page on GitHub Pages has no sessions of its own and never sees who opens it. This lists the account connected in this browser ' +
+      'and the accounts behind the most recent requests. It is read from GitHub each time and nothing is stored.';
+
+    // One bar per hour, oldest on the left.
+    const svg = $('ovRate');
+    svg.textContent = '';
+    const bars = new Array(24).fill(0);
+    recent.forEach((i) => { bars[23 - Math.min(23, Math.floor((now - new Date(i.created_at)) / 3600000))]++; });
+    const max = Math.max(1, Math.max.apply(null, bars));
+    bars.forEach((v, i) => {
+      if (!v) return;
+      const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      const h = Math.max(2, v * 22 / max);
+      r.setAttribute('x', (i * 7.5).toFixed(2)); r.setAttribute('y', (24 - h).toFixed(2));
+      r.setAttribute('width', '6.5'); r.setAttribute('height', h.toFixed(2));
+      svg.appendChild(r);
+    });
+    const open = issues.filter((i) => i.state === 'open').length;
+    setNum('tRate', token ? fmtN(recent.length) : '–');
+    $('tRateSub').textContent = !token ? 'connect to see' : open ? fmtN(open) + ' being processed now' : 'none waiting';
+    $('ovLiveMeta').textContent = token ? fmtN(recent.length) + ' in the last 24 hours' : '';
+    $('ovLiveNote').textContent = 'Every change is a request that a workflow applies, so this is the console\'s traffic: who asked for what, and how it ended. ' +
+      'Client IP addresses are not shown because GitHub Pages does not give them to the page; requests are listed by GitHub account instead. ' +
+      'Fetches of the feeds by firewalls are served by the storage account and are not visible here.';
+
+    if (ov.paused) return;
+    const body = $('ovLive');
+    body.textContent = '';
+    issues.forEach((i) => {
+      const tr = document.createElement('tr');
+      if (ov.seen && !ov.seen.has(i.number + i.state)) tr.className = 'is-new';
+      const kind = el('td');
+      const k = requestKind(i.title);
+      kind.appendChild(pill(k[0], k[1]));
+      const what = el('td', 'path', i.title.replace(/^\[EDL\]\s*/, ''));
+      what.title = i.title;
+      const o = i.state === 'open' ? ['busy', 'Running'] : (i.labels.map((l) => OUTCOMES[l]).filter(Boolean)[0] || ['bad', 'Closed']);
+      const outcome = el('td');
+      outcome.appendChild(pill(o[0], o[1]));
+      const link = el('td');
+      const a = el('a', null, '#' + i.number);
+      a.href = 'https://github.com/' + policy.repo + '/issues/' + i.number;
+      a.target = '_blank'; a.rel = 'noopener';
+      link.appendChild(a);
+      const when = el('td', null, fmtSpan((now - new Date(i.created_at)) / 1000) + ' ago');
+      when.title = fmtWhen(i.created_at);
+      tr.append(when, el('td', null, '@' + i.user), kind, what, outcome,
+        el('td', 'dim', i.closed_at ? fmtSpan((new Date(i.closed_at) - new Date(i.created_at)) / 1000) : ''), link);
+      body.appendChild(tr);
+    });
+    ov.seen = new Set(issues.map((i) => i.number + i.state));
+    $('ovLiveEmpty').hidden = issues.length > 0;
+    $('ovLiveEmptyText').textContent = token ? 'No requests yet. They appear here as they arrive.' : 'Connect GitHub to see requests as they arrive.';
+  }
+
+  function renderOverview() {
+    const feeds = feedStats();
+    ov.data = feeds;
+    const sum = (k) => feeds.reduce((n, f) => n + (f[k] || 0), 0);
+    const have = !!snapshot;
+    setNum('tFeeds', fmtN(feeds.length));
+    const kinds = feeds.reduce((m, f) => { m[f.kind] = (m[f.kind] || 0) + 1; return m; }, {});
+    $('tFeedsSub').textContent = [kinds.console ? kinds.console + ' console' : '', kinds.imported ? kinds.imported + ' imported' : '', kinds.asn ? kinds.asn + ' ASN' : ''].filter(Boolean).join(' · ');
+    setNum('tEntries', have ? fmtN(sum('entries')) : '–');
+    $('tEntriesSub').textContent = have ? 'across every feed' : '';
+    setNum('tPending', have ? fmtN(sum('pending')) : '–');
+    $('tPendingSub').textContent = !have ? '' : sum('expired') ? fmtN(sum('expired')) + ' due for removal on the next hourly run' : 'will be removed on time';
+    setNum('tSoon', have ? fmtN(sum('expiring_24h')) : '–');
+    const next = feeds.map((f) => f.next_expiry).filter(Boolean).sort()[0];
+    $('tSoonSub').textContent = !have ? '' : next ? 'next in ' + fmtSpan((new Date(next) - Date.now()) / 1000) : 'nothing scheduled';
+    renderFeeds(have ? feeds : []);
+    renderServer();
+  }
+
+  async function loadOverview() {
+    if (!token) {
+      snapshot = null;
+      $('ovMeta').textContent = 'Connect GitHub to load the overview';
+      renderOverview(); renderLive();
+      return;
+    }
+    const res = await loadSnapshot();
+    if (!ov.runChecked || ov.run) await loadRun();
+    renderOverview();
+    $('ovMeta').textContent = res.ok ? 'Updated ' + new Date().toLocaleTimeString('en-GB')
+      : res.status === 404 ? 'No snapshot yet: it appears after the first request or hourly run' : res.message;
+  }
+
+  // The last scheduled run. Needs Actions: Read-only on the token, which is optional:
+  // without it the row is simply left out, and the page stops asking.
+  async function loadRun() {
+    ov.runChecked = true;
+    try {
+      const res = await api('/repos/' + policy.repo + '/actions/workflows/edl-prune.yml/runs?per_page=1');
+      if (!res.ok) { ov.run = null; return; }
+      const run = ((await res.json()).workflow_runs || [])[0];
+      ov.run = run ? { at: run.run_started_at || run.created_at, result: run.conclusion || run.status } : null;
+    } catch (e) { /* keep what we have */ }
+  }
+
+  async function loadLive() {
+    if (!token) return;
+    try {
+      const res = await api('/repos/' + policy.repo + '/issues?state=all&per_page=50&sort=created&direction=desc');
+      if (!res.ok) return;
+      ov.issues = (await res.json()).filter((i) => !i.pull_request && /^\[EDL\]/.test(i.title || '')).map((i) => ({
+        number: i.number, title: String(i.title).slice(0, 160), user: (i.user || {}).login || 'unknown', state: i.state,
+        created_at: i.created_at, closed_at: i.closed_at, labels: (i.labels || []).map((l) => l.name) }));
+    } catch (e) { return; }
+    renderLive();
+    renderServer();
+  }
+
+  function stopOverview() {
+    clearInterval(ov.timer); clearInterval(ov.liveTimer);
+    ov.timer = ov.liveTimer = null;
+  }
+
+  function startOverview() {
+    stopOverview();
+    if (document.hidden || !policy) return;
+    loadOverview();
+    renderLive();
+    loadLive();
+    if (!token) return;
+    ov.timer = setInterval(loadOverview, 60000);
+    ov.liveTimer = setInterval(loadLive, 30000);
+  }
+
+  function togglePause() {
+    ov.paused = !ov.paused;
+    $('ovPause').textContent = ov.paused ? 'Resume' : 'Pause';
+    $('ovLiveDot').classList.toggle('is-paused', ov.paused);
+    if (!ov.paused) renderLive();
+  }
+
+  /* ---------- Policy: applying it to the page ---------- */
+  function applyPolicy(p) {
+    const keep = policy ? { feed: $('feed').value, ttl: $('ttl').value, category: $('category').value, source: $('source').value } : {};
+    policy = p;
+    validator = EDLValidate.createValidator(policy);
+    const status = $('policyStatus');
+    status.classList.remove('is-bad');
+    status.classList.add('is-ok');
+    $('policyStatusText').textContent = 'Policy v' + policy.version + ' active';
+    $('policyStatusEditText').textContent = 'Edit policy v' + policy.version;
+    status.title = policy.updated_by ? 'Version ' + policy.version + ', saved by ' + policy.updated_by + ' ' + fmtWhen(policy.updated_at) : 'Version ' + policy.version;
+    enhanceSelect($('feed'), policy.feeds.map((f) => ({ value: f.id, label: f.label, hint: f.hint }))).choose(keep.feed);
+    enhanceSelect($('ttl'), policy.ttl_hours.map((t) => ({ value: String(t.hours), label: t.label })))
+      .choose(policy.ttl_hours.some((t) => String(t.hours) === keep.ttl) ? keep.ttl : policy.default_ttl_hours);
+    enhanceSelect($('category'), policy.categories.map((c) => ({ value: c.id, label: c.label }))).choose(keep.category);
+    enhanceSelect($('source'), policy.sources.map((s) => ({ value: s.id, label: s.label }))).choose(keep.source);
+    $('purgeFeeds').textContent = policy.feeds.filter((f) => f.ttl).map((f) => f.label).join(', ');
+    $('policy').textContent = '';
+    renderPolicy();
+    onFeedChange();
+    runValidation();
+    $('repoName').textContent = policy.repo;
+  }
+
+  // The policy as it is in the repository now. The published page can be a build behind
+  // after a save; the connected account reads the file itself.
+  async function refreshPolicy() {
+    const res = await repoJson('docs/policy.json', '');
+    if (!res.ok || !res.data || !Array.isArray(res.data.feeds)) return null;
+    if (res.data.repo !== policy.repo) return null;        // not this console's policy
+    if (res.data.version !== policy.version) {
+      try { applyPolicy(res.data); } catch (e) { return null; }
+    }
+    return res.data;
+  }
+
+  /* ---------- Policy editor ---------- */
+  // A table per part of the policy, edited in place like the IOC viewer. Nothing is
+  // sent until Save: that is a request like any other, which the workflow checks, commits
+  // as the next version of docs/policy.json and keeps in the history on the edl-state branch.
+  const pe = { tab: 'protected', draft: null, orig: null, history: [], filter: '' };
+  const idCols = [{ f: 'id', h: 'Short name (stored with each request)', c: 'cell--m' }, { f: 'label', h: 'Shown as', c: 'cell--l' }];
+  const PTABS = [
+    { id: 'protected', label: 'Never-block list', key: 'protected', blank: () => ({ group: 'Other', cidr: '', label: '' }),
+      cols: [{ f: 'cidr', h: 'Address or range', c: 'cell--s' }, { f: 'label', h: 'What it is', c: 'cell--l' }, { f: 'group', h: 'Group', c: 'cell--m' }],
+      note: 'Requests that touch any of these are refused. Enter one address or CIDR range per row.' },
+    { id: 'limits', label: 'Limits', form: true, note: 'How much one request may block.' },
+    { id: 'ttl', label: 'Durations', key: 'ttl_hours', blank: () => ({ hours: '', label: '' }),
+      cols: [{ f: 'hours', h: 'Hours', c: 'cell--s', num: true }, { f: 'label', h: 'Shown as', c: 'cell--l' }],
+      note: 'The block durations offered on the request form.' },
+    { id: 'categories', label: 'Categories', key: 'categories', blank: () => ({ id: '', label: '' }), cols: idCols, note: 'The threat categories offered on the request form.' },
+    { id: 'sources', label: 'Sources', key: 'sources', blank: () => ({ id: '', label: '' }), cols: idCols, note: 'The detection sources offered on the request form.' },
+    { id: 'feeds', label: 'Feeds', key: 'feeds', fixed: true,
+      cols: [{ f: 'id', h: 'Feed', ro: true }, { f: 'label', h: 'Name', c: 'cell--m' }, { f: 'hint', h: 'Description', c: 'cell--l' },
+        { f: 'exempt', h: 'Never-block ranges allowed in this feed', c: 'cell--m', list: true }],
+      note: 'Feeds can be renamed here. A range allowed in a feed must match a never-block row exactly; separate several with commas.' },
+    { id: 'history', label: 'Versions', history: true, note: 'Every saved version is kept. Loading one puts it in the editor; it becomes active when you save.' },
+  ];
+  const copy = (o) => JSON.parse(JSON.stringify(o));
+  const peDirty = () => JSON.stringify(pe.draft) !== JSON.stringify(pe.orig);
+
+  function peTabs() {
+    const tabs = $('polTabs');
+    tabs.textContent = '';
+    PTABS.forEach((t) => {
+      const b = el('button', 'tab', t.label);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(t.id === pe.tab));
+      const n = t.key ? pe.draft[t.key].length : t.history ? pe.history.length : null;
+      if (n != null) b.appendChild(el('small', null, String(n)));
+      if (t.key && JSON.stringify(pe.draft[t.key]) !== JSON.stringify(pe.orig[t.key])) b.classList.add('is-dirty');
+      if (t.form && ['max_entries', 'max_reason_length', 'allow_ipv6', 'min_prefix', 'default_ttl_hours'].some((k) => JSON.stringify(pe.draft[k]) !== JSON.stringify(pe.orig[k]))) b.classList.add('is-dirty');
+      b.addEventListener('click', () => { pe.tab = t.id; pe.filter = ''; $('polFilter').value = ''; renderEditor(); });
+      tabs.appendChild(b);
+    });
+  }
+
+  function peFooter() {
+    const dirty = peDirty();
+    $('polSave').disabled = !dirty;
+    $('polDiscard').disabled = !dirty;
+    $('polChanges').textContent = dirty ? 'Unsaved changes · saving makes version ' + (pe.orig.version + 1) : '';
+    $('polDlgMeta').textContent = 'Version ' + pe.orig.version + ' is active' + (pe.orig.updated_by ? ' · saved by ' + pe.orig.updated_by + ' ' + fmtDate(pe.orig.updated_at) : '');
+  }
+
+  function peChanged() { peTabs(); peFooter(); }
+
+  function renderEditor() {
+    const tab = PTABS.find((t) => t.id === pe.tab);
+    const head = $('polHead'), body = $('polBody');
+    head.textContent = ''; body.textContent = '';
+    $('polError').hidden = true;
+    $('polForm').hidden = !tab.form;
+    $('polAdd').hidden = !tab.key || !!tab.fixed;
+    $('polFilter').hidden = !tab.key;
+    $('polNote').textContent = tab.note;
+    $('polEmpty').hidden = true;
+    peChanged();
+    if (tab.form) {
+      const d = pe.draft;
+      $('polV4').value = d.min_prefix.v4; $('polV6').value = d.min_prefix.v6;
+      $('polMax').value = d.max_entries; $('polReason').value = d.max_reason_length; $('polV6On').checked = !!d.allow_ipv6;
+      const sel = $('polDefault');
+      sel.textContent = '';
+      d.ttl_hours.forEach((t) => { const o = el('option', null, t.label || t.hours + ' hours'); o.value = String(t.hours); sel.appendChild(o); });
+      sel.value = String(d.default_ttl_hours);
+      return;
+    }
+    const hr = document.createElement('tr');
+    if (tab.history) {
+      ['Version', 'Saved by', 'Saved (UTC)', ''].forEach((h) => hr.appendChild(el('th', null, h)));
+      head.appendChild(hr);
+      pe.history.forEach((h) => {
+        const tr = document.createElement('tr');
+        const act = el('td', 'act');
+        if (h.version === pe.orig.version) act.appendChild(pill('ok', 'Active'));
+        else {
+          const b = el('button', 'linkbtn', 'Load into editor');
+          b.type = 'button';
+          b.addEventListener('click', () => loadVersion(h.version));
+          act.appendChild(b);
+        }
+        tr.append(el('td', 'ro', 'Version ' + h.version), el('td', 'ro', h.saved_by || ''), el('td', null, h.saved_at ? fmtDate(h.saved_at) : ''), act);
+        body.appendChild(tr);
+      });
+      $('polEmpty').hidden = pe.history.length > 0;
+      $('polEmptyText').textContent = 'No earlier versions yet. The first save keeps the policy the console came with as version ' + pe.orig.version + '.';
+      return;
+    }
+    hr.appendChild(el('th', null, '#'));
+    tab.cols.forEach((c) => hr.appendChild(el('th', null, c.h)));
+    hr.appendChild(el('th', null, ''));
+    head.appendChild(hr);
+    const rows = pe.draft[tab.key];
+    const q = pe.filter.trim().toLowerCase();
+    const seen = {};
+    rows.forEach((r) => { const k = String(r[tab.cols[0].f]).trim().toLowerCase(); seen[k] = (seen[k] || 0) + 1; });
+    let shown = 0;
+    rows.forEach((row, i) => {
+      if (q && !tab.cols.some((c) => String(row[c.f] == null ? '' : row[c.f]).toLowerCase().includes(q))) return;
+      shown++;
+      const tr = document.createElement('tr');
+      tr.appendChild(el('td', 'num', String(i + 1)));
+      tab.cols.forEach((c, ci) => {
+        if (c.ro) { tr.appendChild(el('td', 'ro', row[c.f])); return; }
+        const td = el('td', 'cell ' + (c.c || ''));
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.spellcheck = false;
+        input.autocomplete = 'off';
+        input.setAttribute('aria-label', c.h);
+        input.value = c.list ? (row[c.f] || []).join(', ') : row[c.f] == null ? '' : row[c.f];
+        const mark = () => {
+          const v = String(row[c.f] == null ? '' : row[c.f]).trim();
+          const first = ci === 0 && !c.list;
+          td.classList.toggle('is-invalid', !!((!c.list && c.f !== 'group' && c.f !== 'hint' && !v) || (first && seen[v.toLowerCase()] > 1) || (c.num && !/^\d+$/.test(v))));
+        };
+        input.addEventListener('input', () => {
+          const v = input.value;
+          if (c.list) { const parts = v.split(/[\s,]+/).filter(Boolean); if (parts.length) row[c.f] = parts; else delete row[c.f]; }
+          else row[c.f] = c.num && /^\d+$/.test(v.trim()) ? Number(v.trim()) : v;
+          mark();
+          peChanged();
+        });
+        mark();
+        td.appendChild(input);
+        tr.appendChild(td);
+      });
+      const act = el('td', 'act');
+      if (!tab.fixed) {
+        const del = el('button', 'rowbtn', '✕');
+        del.type = 'button';
+        del.title = 'Remove this row';
+        del.setAttribute('aria-label', 'Remove this row');
+        del.addEventListener('click', () => { rows.splice(i, 1); renderEditor(); });
+        act.appendChild(del);
+      }
+      tr.appendChild(act);
+      body.appendChild(tr);
+    });
+    $('polEmpty').hidden = shown > 0;
+    $('polEmptyText').textContent = q ? 'No rows match the filter.' : 'No rows.';
+  }
+
+  async function loadVersion(n) {
+    const res = await repoJson('policy-history/v' + String(n).padStart(6, '0') + '.json', 'edl-state');
+    if (!res.ok || !res.data.policy) { snack('Could not load version ' + n + '.'); return; }
+    const old = res.data.policy;
+    // Which feeds exist cannot change, so the current feeds keep their place and take the old names.
+    const feeds = pe.orig.feeds.map((f) => Object.assign(copy(f), (old.feeds || []).filter((o) => o.id === f.id).map((o) => {
+      const part = { label: o.label, hint: o.hint || '' };
+      if (o.exempt) part.exempt = o.exempt;
+      return part;
+    })[0] || {}));
+    pe.draft = Object.assign(copy(pe.orig), copy(old), { feeds, version: pe.orig.version, updated_at: pe.orig.updated_at, updated_by: pe.orig.updated_by,
+      repo: pe.orig.repo, marker: pe.orig.marker });
+    if (!pe.orig.updated_at) { delete pe.draft.updated_at; delete pe.draft.updated_by; }
+    pe.tab = 'protected';
+    renderEditor();
+    snack('Version ' + n + ' is in the editor. Save to make it the active policy.');
+  }
+
+  async function loadHistory() {
+    const res = await repoJson('policy-history/index.json', 'edl-state');
+    pe.history = res.ok && Array.isArray(res.data) ? res.data : [];
+  }
+
+  async function openPolicyEditor() {
+    if (!token) { $('connectDialog').showModal(); snack('Connect GitHub to edit the policy.'); return; }
+    if (!me.can.policy) { snack(me.need.policy === 'off' ? 'The policy editor is switched off in access.json.' : 'Changing the policy needs ' + me.need.policy + ' access to ' + policy.repo + '.'); return; }
+    const current = await refreshPolicy();
+    if (!current) { snack('Could not load the policy from the repository; the token needs Contents: Read-only.'); return; }
+    await loadHistory();
+    pe.orig = copy(current);
+    pe.draft = copy(pe.orig);
+    pe.tab = 'protected'; pe.filter = ''; $('polFilter').value = '';
+    renderEditor();
+    if (!$('polDialog').open) $('polDialog').showModal();
+  }
+
+  function savePolicy() {
+    $('polError').hidden = true;
+    const base = pe.orig.version;
+    const title = '[EDL] Policy · version ' + (base + 1);
+    const body = requestBody('**Action:** save the policy as version ' + (base + 1) + ' · **Replaces:** version ' + base,
+      { v: 1, action: 'policy', base_version: base, policy: pe.draft }, true);
+    if (body.length > 60000) {
+      $('polError').textContent = 'The policy is too large to send as one request (' + body.length + ' of 60000 characters). Shorten descriptions or remove rows.';
+      $('polError').hidden = false;
+      return;
+    }
+    sendRequest(title, body, null, async () => {
+      // The version on the header button and the request form follow at once.
+      let now = await refreshPolicy();
+      for (let i = 0; i < 3 && (!now || now.version === base); i++) { await sleep(2000); now = await refreshPolicy(); }
+      if (!now || now.version === base) { snack('Saved. Reload the page in a moment to see the new version.'); return; }
+      pe.orig = copy(now);
+      pe.draft = copy(pe.orig);
+      await loadHistory();
+      renderEditor();
+      snack('Policy version ' + now.version + ' is active.');
+      if (view === 'overview') renderServer();
+    }, ['Submitting request', 'Workflow authorizing and checking the policy', 'Committing the new version', 'Done']);
+  }
+
+  function closePolicyEditor() {
+    if (peDirty() && !confirm('Close without saving? Your changes to the policy will be lost.')) return;
+    $('polDialog').close();
+  }
+
   /* ---------- Boot ---------- */
   async function init() {
     const status = $('policyStatus');
+    let loaded;
     try {
       const res = await fetch('policy.json', { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      policy = await res.json();
-      validator = EDLValidate.createValidator(policy);
+      loaded = await res.json();
+      validator = EDLValidate.createValidator(loaded);
     } catch (e) {
       status.classList.add('is-bad');
       $('policyStatusText').textContent = 'Policy failed to load';
       snack('Could not load the never-block policy; submissions are disabled.');
       return;
     }
-    status.classList.add('is-ok');
-    $('policyStatusText').textContent = 'Policy v' + policy.version + ' active';
-    $('repoName').textContent = policy.repo;
-    $('logLink').href = 'https://github.com/' + policy.repo + '/issues?q=' + encodeURIComponent('is:issue in:title "[EDL]"');
-
-    enhanceSelect($('feed'), policy.feeds.map((f) => ({ value: f.id, label: f.label, hint: f.hint })));
-    enhanceSelect($('ttl'), policy.ttl_hours.map((t) => ({ value: String(t.hours), label: t.label })))
-      .choose(policy.default_ttl_hours);
-    enhanceSelect($('category'), policy.categories.map((c) => ({ value: c.id, label: c.label })));
-    enhanceSelect($('source'), policy.sources.map((s) => ({ value: s.id, label: s.label })));
 
     $('feed').addEventListener('change', onFeedChange);
     $('ips').addEventListener('input', runValidation);
@@ -782,28 +1607,36 @@
     $('dlgCancel').addEventListener('click', () => $('reviewDialog').close());
     $('dlgCopy').addEventListener('click', copyRequest);
     $('dlgSubmit').addEventListener('click', submit);
-    $('purgeFeeds').textContent = policy.feeds.filter((f) => f.ttl).map((f) => f.label).join(', ');
-    $('purgeBtn').disabled = false;
     $('purgeBtn').addEventListener('click', () => $('purgeDialog').showModal());
     $('purgeCancel').addEventListener('click', () => $('purgeDialog').close());
     $('purgeSubmit').addEventListener('click', purge);
 
-    // Opens GitHub's token form with the owner and permissions already chosen.
-    $('tokenLink').href = 'https://github.com/settings/personal-access-tokens/new?name=' +
-      encodeURIComponent('EDL Feed Console') + '&target_name=' + encodeURIComponent(policy.repo.split('/')[0]) +
-      '&description=' + encodeURIComponent('Submit EDL requests and read the feed snapshot') +
-      '&issues=write&contents=read';
-    $('tokenOwner').textContent = policy.repo.split('/')[0];
-    $('tokenRepo').textContent = policy.repo.split('/')[1];
-    $('connectBtn').disabled = false;
+    $('progressClose').addEventListener('click', () => $('progressDialog').close());
+
     $('connectBtn').addEventListener('click', () => $('connectDialog').showModal());
+    $('ovConnect').addEventListener('click', () => $('connectDialog').showModal());
     $('connectCancel').addEventListener('click', () => $('connectDialog').close());
     $('connectSave').addEventListener('click', connect);
     $('tokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
     $('disconnectBtn').addEventListener('click', disconnect);
-    $('progressClose').addEventListener('click', () => $('progressDialog').close());
 
-    $('viewerBtn').disabled = false;
+    $('aggBtn').addEventListener('click', () => openSources('aggDialog'));
+    $('asnBtn').addEventListener('click', () => openSources('asnDialog'));
+    $('aggClose').addEventListener('click', () => $('aggDialog').close());
+    $('asnClose').addEventListener('click', () => $('asnDialog').close());
+    $('aggRefresh').addEventListener('click', loadSources);
+    $('asnRefresh').addEventListener('click', loadSources);
+    $('aggAdd').addEventListener('click', addImport);
+    $('asnAdd').addEventListener('click', addAsn);
+    $('aggUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') addImport(); });
+    $('asnNumber').addEventListener('keydown', (e) => { if (e.key === 'Enter') addAsn(); });
+    $('asnRebuild').addEventListener('click', () => changeSources('Rebuild every ASN feed', { op: 'asn-refresh' }));
+    $('asnTimeSave').addEventListener('click', () => {
+      const time = $('asnTime').value;
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) { $('asnError').textContent = 'Give the time as HH:MM, for example 00:00.'; $('asnError').hidden = false; return; }
+      changeSources('ASN feeds daily at ' + time + ' UTC', { op: 'asn-time', time });
+    });
+
     $('viewerBtn').addEventListener('click', openViewer);
     $('viewerClose').addEventListener('click', () => $('viewerDialog').close());
     $('viewerRefresh').addEventListener('click', loadViewer);
@@ -818,12 +1651,49 @@
       const inputs = $('viewerBody').querySelectorAll('tr:last-child input');
       if (inputs[0]) { inputs[0].scrollIntoView({ block: 'nearest' }); inputs[0].focus(); }
     });
-    showConnection();
-    restoreConnection();
+    document.querySelectorAll('.btn--nav').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+    window.addEventListener('hashchange', () => showView(location.hash.slice(1)));
+    document.addEventListener('visibilitychange', () => { if (document.hidden) stopOverview(); else if (view === 'overview') startOverview(); });
+    $('ovPause').addEventListener('click', togglePause);
+    $('ovRefresh').addEventListener('click', () => { if (token) { loadOverview(); loadLive(); } else $('connectDialog').showModal(); });
 
-    renderPolicy();
-    onFeedChange();
-    runValidation();
+    $('policyStatus').addEventListener('click', openPolicyEditor);
+    $('polEditBtn').addEventListener('click', openPolicyEditor);
+    $('polClose').addEventListener('click', closePolicyEditor);
+    $('polDialog').addEventListener('cancel', (e) => { if (peDirty()) { e.preventDefault(); closePolicyEditor(); } });
+    $('polSave').addEventListener('click', savePolicy);
+    $('polDiscard').addEventListener('click', () => { pe.draft = copy(pe.orig); renderEditor(); });
+    $('polFilter').addEventListener('input', (e) => { pe.filter = e.target.value; renderEditor(); });
+    $('polAdd').addEventListener('click', () => {
+      const tab = PTABS.find((t) => t.id === pe.tab);
+      pe.filter = ''; $('polFilter').value = '';
+      pe.draft[tab.key].push(tab.blank());
+      renderEditor();
+      const input = $('polBody').querySelector('tr:last-child input');
+      if (input) { input.scrollIntoView({ block: 'nearest' }); input.focus(); }
+    });
+    const num = (id, set) => $(id).addEventListener('input', () => { const v = $(id).value.trim(); set(/^\d+$/.test(v) ? Number(v) : v); peChanged(); });
+    num('polV4', (v) => { pe.draft.min_prefix.v4 = v; });
+    num('polV6', (v) => { pe.draft.min_prefix.v6 = v; });
+    num('polMax', (v) => { pe.draft.max_entries = v; });
+    num('polReason', (v) => { pe.draft.max_reason_length = v; });
+    $('polDefault').addEventListener('change', () => { pe.draft.default_ttl_hours = Number($('polDefault').value); peChanged(); });
+    $('polV6On').addEventListener('change', () => { pe.draft.allow_ipv6 = $('polV6On').checked; peChanged(); });
+
+    applyPolicy(loaded);
+    $('logLink').href = 'https://github.com/' + policy.repo + '/issues?q=' + encodeURIComponent('is:issue in:title "[EDL]"');
+    // Opens GitHub's token form with the owner and permissions already chosen.
+    $('tokenLink').href = 'https://github.com/settings/personal-access-tokens/new?name=' +
+      encodeURIComponent('EDL Feed Console') + '&target_name=' + encodeURIComponent(policy.repo.split('/')[0]) +
+      '&description=' + encodeURIComponent('Submit EDL requests and read the feed snapshot') +
+      '&issues=write&contents=read&actions=read';
+    $('tokenOwner').textContent = policy.repo.split('/')[0];
+    $('tokenRepo').textContent = policy.repo.split('/')[1];
+    ['connectBtn', 'viewerBtn', 'aggBtn', 'asnBtn', 'purgeBtn'].forEach((id) => { $(id).disabled = false; });
+    showConnection();
+    showAccess();
+    showView(location.hash.slice(1) || 'overview');
+    restoreConnection();
   }
 
   init();
