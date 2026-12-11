@@ -5,6 +5,7 @@
   edl.py apply   check again, then write the entries to the feed blob
   edl.py prune   remove expired entries from the expiring feeds, then refresh the imported
                  and ASN feeds that are due
+  edl.py policy-pr   validate a policy pull request from the console, then merge or close it
   edl.py fail    comment on the issue that the run failed
   edl.py preflight   report whether the runner can reach the storage account
 
@@ -211,8 +212,19 @@ class AzureStore:
             kwargs["overwrite"] = False
         else:
             kwargs.update(overwrite=True, etag=etag, match_condition=MatchConditions.IfNotModified)
+        from azure.core.exceptions import ResourceNotFoundError
+        blob = self.svc.get_blob_client(container, name)
         try:
-            self.svc.get_blob_client(container, name).upload_blob(text.encode("utf-8"), **kwargs)
+            try:
+                blob.upload_blob(text.encode("utf-8"), **kwargs)
+            except ResourceNotFoundError as e:
+                if getattr(e, "error_code", "") != "ContainerNotFound":
+                    raise
+                # The container is missing too. Create it private; if the identity may not
+                # (its role is on existing containers only), the error says so.
+                print(f"::notice::Container {container} does not exist; creating it (private).")
+                self.svc.create_container(container)
+                blob.upload_blob(text.encode("utf-8"), **kwargs)
         except (ResourceExistsError, ResourceModifiedError) as e:
             raise Conflict() from e
 
@@ -354,16 +366,31 @@ def get_store():
     if profile:
         open_network_window(store.credential, profile)
         store.wait_until_reachable(*feed_location("temp"))
+    ensure_feed_blobs(store, Policy.load())
     return store
 
 
-def update_blob(store, container, name, fn, content_type, must_exist):
-    """Read-modify-write guarded by the blob ETag, so concurrent runs never lose entries."""
+def ensure_feed_blobs(store, policy):
+    """Create, empty, every feed blob that does not exist yet, so the firewall gets an empty
+    list instead of "not found" and later writes have something to update. Existing blobs
+    are never touched: the create is conditional on the blob not being there."""
+    for feed in policy.data["feeds"]:
+        for t in [t["id"] for t in feed.get("targets", [])] or [None]:
+            container, name = feed_location(feed["id"], t)
+            if store.read(container, name)[0] is None:
+                try:
+                    store.write(container, name, "", None, "text/plain; charset=utf-8")
+                    print(f"Created empty feed blob {container}/{name}.")
+                except Conflict:      # another run created it in the meantime
+                    pass
+
+
+def update_blob(store, container, name, fn, content_type, must_exist=False):
+    """Read-modify-write guarded by the blob ETag, so concurrent runs never lose entries.
+    A missing blob is created (must_exist is kept for callers and no longer refuses)."""
     for _ in range(8):
         text, etag = store.read(container, name)
-        if text is None:
-            if must_exist:
-                raise SystemExit(f"Blob {container}/{name} does not exist; refusing to create a feed.")
+        if text is None:      # a blob that does not exist yet is created by this write
             text = ""
         new_text, result = fn(text)
         if new_text == text:
@@ -519,7 +546,7 @@ PERMISSION_RANK = {"none": 0, "read": 1, "write": 2, "admin": 3}
 def authorize(login, feed_id):
     """Fail closed: allowed only if GitHub reports the author's permission on this
     repository as at least the feed's min_permission (triage counts as read,
-    maintain as write). feed_id is a feed, or "purge", "policy" or "sources"."""
+    maintain as write). feed_id is a feed, or "purge" or "sources"."""
     access = json.loads(ACCESS_PATH.read_text()).get(feed_id, {})
     if access.get("enabled") is False:      # switched off for everyone, e.g. the policy editor
         return False
@@ -559,16 +586,8 @@ def parse_request(body, policy):
     if req.get("action") == "purge":
         return {"action": "purge"}
     if req.get("action") == "policy":
-        # A save from the policy editor. It names the version it was edited from, so two
-        # people editing at once cannot silently undo each other.
-        current = policy.data.get("version")
-        if req.get("base_version") != current:
-            raise Rejected("edl:rejected", f"The policy was not changed. It is at version {current} now, and this edit "
-                           "started from another version. Reload the console, open the editor again and repeat your changes.")
-        try:
-            return {"action": "policy", "data": policy_edit.check(req.get("policy"), policy.data, Policy)}
-        except policy_edit.PolicyError as e:
-            raise Rejected("edl:rejected", f"The policy was not changed. {plain(e)}")
+        raise Rejected("edl:rejected", "The policy is no longer changed by a request. Save it from the console's policy "
+                       "editor, which opens a pull request that is checked and merged automatically.")
     if req.get("action") == "source":
         # A change to the imported feeds or the ASN feeds.
         try:
@@ -701,9 +720,6 @@ def checked_request(policy):
         if req["action"] == "purge":
             if not authorize(login, "purge"):
                 raise Rejected("edl:denied", f"@{login} is not authorized to purge stale entries. Nothing was changed.")
-        elif req["action"] == "policy":
-            if not authorize(login, "policy"):
-                raise Rejected("edl:denied", f"@{login} is not authorized to change the policy. Nothing was changed.")
         elif req["action"] == "source":
             if not authorize(login, "sources"):
                 raise Rejected("edl:denied", f"@{login} is not authorized to change the imported and ASN feeds. "
@@ -732,9 +748,6 @@ def cmd_apply(policy):
     if not checked:
         return
     number, login, req = checked
-    if req["action"] == "policy":
-        apply_policy(policy, number, login, req)      # GitHub only; storage is not touched
-        return
     if req["action"] == "source":
         store = get_store()
         apply_source(store, policy, number, login, req)
@@ -1005,43 +1018,186 @@ def keep_policy_version(data, saved_by, saved_at):
     print("::warning::Could not update the policy history index.")
 
 
-def apply_policy(policy, number, login, req):
-    """Commit a checked policy as the next version of docs/policy.json."""
-    old = policy.data
-    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
-    new = dict(req["data"])
-    new["version"] = int(old.get("version", 0)) + 1
-    new["updated_at"], new["updated_by"] = now, login
-    try:   # history is a convenience; the save itself must not depend on it
-        keep_policy_version(old, old.get("updated_by", "shipped with the console"), old.get("updated_at"))
-    except Exception as e:
-        print(f"::warning::Could not keep policy version {old.get('version')}: {e}")
-    text, sha = repo_get(POLICY_REPO_PATH)
-    try:   # this run's checkout can be older than the branch: never replace a version it has not seen
-        moved = text is not None and json.loads(text).get("version") != old.get("version")
-    except ValueError:
-        moved = False
-    if moved:
-        respond(number, "edl:rejected", "### Request refused\n\nThe policy was not changed: another version was saved "
-                "while this one was on its way. Reload the console, open the editor again and repeat your changes.", "not_planned")
+# --------------------------------------------------------------------------- policy pull requests
+#
+# The policy editor saves by opening a pull request that changes docs/policy.json and nothing
+# else, from a branch named edl-policy/... in this repository. The policy workflow runs this
+# on pull_request_target: the code is the default branch's, never the pull request's, and the
+# proposed policy is only ever read as data, by commit, through the API. A valid pull request
+# is merged and its branch deleted; anything else is closed with the reason.
+
+POLICY_BRANCH_PREFIX = "edl-policy/"
+pr_log = []        # tests: what was done to the pull request
+
+
+def pr_api(method, path, body=None):
+    return gh(method, f"/repos/{os.environ['GITHUB_REPOSITORY']}{path}", body)
+
+
+def pr_changed_files(base, sha):
+    """Paths that differ between the default branch and one commit (a list), or None."""
+    root = os.environ.get("EDL_REPO_DIR")
+    if root:      # tests: a commit is a directory
+        head, default = Path(root) / sha, Path(root) / "_default"
+        if not head.is_dir():
+            return None
+        return sorted(p.relative_to(head).as_posix() for p in head.rglob("*") if p.is_file()
+                      and (not (default / p.relative_to(head)).exists()
+                           or (default / p.relative_to(head)).read_text() != p.read_text()))
+    status, data = pr_api("GET", f"/compare/{base}...{sha}")
+    if status != 200 or not isinstance(data.get("files"), list) or len(data["files"]) >= 300:
+        return None
+    out = []
+    for f in data["files"]:
+        out.append(f.get("filename"))
+        if f.get("previous_filename"):
+            out.append(f["previous_filename"])
+    return out
+
+
+def pr_commit(branch, text, message, file_sha):
+    """Replace docs/policy.json on the pull request's branch; returns the new commit, or None."""
+    local = repo_test_file(POLICY_REPO_PATH, branch)
+    if local:
+        local.write_text(text)
+        return branch
+    status, data = pr_api("PUT", f"/contents/{POLICY_REPO_PATH}",
+                          {"message": message, "content": base64.b64encode(text.encode()).decode(),
+                           "branch": branch, "sha": file_sha})
+    return (data.get("commit") or {}).get("sha") if status in (200, 201) else None
+
+
+def pr_merge(number, sha, title):
+    """Merge exactly this commit. GitHub refuses if the branch has moved since."""
+    root = os.environ.get("EDL_REPO_DIR")
+    if root:
+        target = Path(root) / "_default" / POLICY_REPO_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text((Path(root) / sha / POLICY_REPO_PATH).read_text())
+        pr_log.append(("merged", number, sha))
+        return True
+    for method in ("squash", "merge", "rebase"):      # whichever the repository allows
+        status, _ = pr_api("PUT", f"/pulls/{number}/merge", {"sha": sha, "merge_method": method, "commit_title": title})
+        if status == 200:
+            return True
+        if status != 405:
+            return False
+    return False
+
+
+def pr_finish(number, branch, message, close):
+    """Say what happened, close the pull request if it was not merged, remove its branch."""
+    pr_log.append(("closed" if close else "done", number, message))
+    pr_api("POST", f"/issues/{number}/comments", {"body": message})
+    if close:
+        pr_api("PATCH", f"/pulls/{number}", {"state": "closed"})
+    if branch and branch.startswith(POLICY_BRANCH_PREFIX):
+        pr_api("DELETE", f"/git/refs/heads/{branch}")
+
+
+def policy_text(data):
+    return json.dumps(data, indent=1) + "\n"
+
+
+def cmd_policy_pr(policy):
+    """Validate a policy pull request, then merge it or close it."""
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    pr, repo = event["pull_request"], os.environ["GITHUB_REPOSITORY"]
+    number, login = pr["number"], pr["user"]["login"]
+    branch, sha, base = pr["head"]["ref"], pr["head"]["sha"], pr["base"]["ref"]
+    if not branch.startswith(POLICY_BRANCH_PREFIX):
+        print("Not a policy pull request; ignoring.")
         return
-    if not repo_put(POLICY_REPO_PATH, json.dumps(new, indent=1) + "\n",
-                    f"Policy version {new['version']} (request #{number} by {login})", sha=sha):
-        respond(number, "edl:rejected", "### Request refused\n\nThe policy was not changed: the workflow could not commit "
-                f"`{POLICY_REPO_PATH}`. Either someone else saved at the same moment, or a branch protection rule "
-                "stops the workflow from pushing to the default branch. Nothing else was changed.", "not_planned")
-        return
+
+    def refuse(why):
+        print(f"Refused: {why}")
+        pr_finish(number, branch if (pr["head"].get("repo") or {}).get("full_name") == repo else None,
+                  f"### Policy change refused\n\n{why}\n\nThe policy was not changed. This pull request has been closed.", True)
+
+    if (pr["head"].get("repo") or {}).get("full_name") != repo:
+        return refuse("Policy changes are accepted only from a branch in this repository, which needs write access to it. "
+                      "Ask a maintainer for access, or ask them to make the change in the console's policy editor.")
+    if base != (event.get("repository") or {}).get("default_branch", base):
+        return refuse("A policy change must target the default branch.")
+    access = json.loads(ACCESS_PATH.read_text()).get("policy", {})
+    if access.get("enabled") is False:
+        return refuse("The policy editor is switched off for this console (`.github/edl/access.json`).")
+    if os.environ.get("EDL_TEST_PERMISSION") is not None:      # tests only
+        have = os.environ["EDL_TEST_PERMISSION"]
+    else:
+        status, data = pr_api("GET", f"/collaborators/{login}/permission")
+        have = data.get("permission") if status == 200 else None
+    if PERMISSION_RANK.get(have, 0) < PERMISSION_RANK["write"]:
+        return refuse(f"@{login} does not have write access to this repository.")
+
+    current_text, _ = repo_get(POLICY_REPO_PATH)        # the default branch as it is now, not this run's checkout
     try:
-        keep_policy_version(new, login, now)
+        current = json.loads(current_text)
+    except (TypeError, ValueError):
+        raise SystemExit(f"Could not read {POLICY_REPO_PATH} on the default branch.")
+    version = int(current.get("version", 0)) + 1
+
+    def proposed(commit):
+        """(cleaned policy, file sha) at one commit, after every check. Raises Rejected."""
+        files = pr_changed_files(base, commit)
+        if files != [POLICY_REPO_PATH]:
+            shown = ", ".join(f"`{plain(f)}`" for f in (files or [])[:10]) or "nothing, or too much to list"
+            raise Rejected("edl:rejected", f"A policy change may touch `{POLICY_REPO_PATH}` and nothing else. This one changes: {shown}.")
+        text, file_sha = repo_get(POLICY_REPO_PATH, commit)
+        if text is None or len(text) > 400_000:
+            raise Rejected("edl:rejected", f"`{POLICY_REPO_PATH}` is missing from the pull request or too large.")
+        try:
+            sent = json.loads(text)
+        except ValueError:
+            raise Rejected("edl:rejected", f"`{POLICY_REPO_PATH}` is not valid JSON.")
+        if not isinstance(sent, dict) or sent.get("version") != version:
+            raise Rejected("edl:rejected", f"The policy is at version {current.get('version')} now, so the next one must be "
+                           f"version {version}. This edit started from another version: reload the console, open the "
+                           "editor again and repeat your changes.")
+        try:
+            clean = policy_edit.check(sent, current, Policy)
+        except policy_edit.PolicyError as e:
+            raise Rejected("edl:rejected", plain(e))
+        clean["version"] = version
+        clean["updated_by"] = login       # who opened the pull request, whatever the file says
+        clean["updated_at"] = sent.get("updated_at") if isinstance(sent.get("updated_at"), str) and \
+            re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)", sent["updated_at"]) else \
+            dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+        return clean, text, file_sha
+
+    try:
+        new, text, file_sha = proposed(sha)
+        if text != policy_text(new):
+            # Valid, but not in the stored form (spacing, order, who saved it). Put the checked
+            # form on the branch, then check that exact commit again before merging it.
+            sha = pr_commit(branch, policy_text(new), f"Policy version {version}: stored form", file_sha)
+            if not sha:
+                raise Rejected("edl:rejected", "The branch changed while the policy was being checked. Save again from the console.")
+            new, text, _ = proposed(sha)
+            if text != policy_text(new):
+                raise Rejected("edl:rejected", "The branch changed while the policy was being checked. Save again from the console.")
+    except Rejected as r:
+        return refuse(r.message)
+
+    try:   # history is a convenience; the save itself must not depend on it
+        keep_policy_version(current, current.get("updated_by", "shipped with the console"), current.get("updated_at"))
     except Exception as e:
-        print(f"::warning::Could not keep policy version {new['version']}: {e}")
+        print(f"::warning::Could not keep policy version {current.get('version')}: {e}")
+    if not pr_merge(number, sha, f"Policy version {version} (#{number} by {login})"):
+        return refuse("The pull request could not be merged. Either the branch changed after it was checked, another "
+                      "version was saved at the same moment, or a branch protection rule stops the workflow from "
+                      "merging into the default branch (see EDL-SETUP.md).")
+    try:
+        keep_policy_version(new, login, new["updated_at"])
+    except Exception as e:
+        print(f"::warning::Could not keep policy version {version}: {e}")
     if not os.environ.get("EDL_REPO_DIR"):
-        # A push made with the workflow's own token may not start a Pages build by itself.
-        status, _ = gh("POST", f"/repos/{os.environ['GITHUB_REPOSITORY']}/pages/builds")
+        # A merge made with the workflow's own token may not start a Pages build by itself.
+        status, _ = pr_api("POST", "/pages/builds")
         if status not in (200, 201):
             print("::notice::Could not ask Pages to rebuild; the published policy.json updates with the next build.")
-    what = policy_edit.summary(old, new)
-    lines = [f"### Policy version {new['version']} is active", "", f"- **Saved by:** @{login}",
+    what = policy_edit.summary(current, new)
+    lines = [f"### Policy version {version} is active", "", f"- **Saved by:** @{login}",
              f"- **Replaces:** version {what['from_version']}",
              f"- **Never-block ranges added:** {len(what['protected_added'])}",
              f"- **Never-block ranges removed:** {len(what['protected_removed'])}"]
@@ -1052,8 +1208,8 @@ def apply_policy(policy, number, login, req):
             lines += ["", f"**{title}**", "", "```", *values, "```"]
     lines += ["", "Requests are checked against the new version from now on. Earlier versions are kept on the "
               f"`{STATE_BRANCH}` branch under `{POLICY_HISTORY}/`."]
-    respond(number, "edl:applied", "\n".join(lines), "completed")
-    print(f"Policy version {new['version']} committed.")
+    pr_finish(number, branch, "\n".join(lines), False)
+    print(f"Policy version {version} merged.")
 
 
 # --------------------------------------------------------------------------- imported and ASN feeds
@@ -1281,7 +1437,7 @@ def cmd_preflight(policy):
 
 def main():
     commands = {"check": cmd_check, "apply": cmd_apply, "prune": cmd_prune,
-                "fail": cmd_fail, "preflight": cmd_preflight}
+                "fail": cmd_fail, "preflight": cmd_preflight, "policy-pr": cmd_policy_pr}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
     commands[sys.argv[1]](Policy.load())

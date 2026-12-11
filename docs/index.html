@@ -8,8 +8,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <title>EDL Feed Console</title>
 <!-- Bump ?v= on all four assets whenever any of them changes, so browsers never mix a new page with cached old files. -->
-<link rel="stylesheet" href="app.css?v=2026121004">
-<script src="theme.js?v=2026121004"></script>
+<link rel="stylesheet" href="app.css?v=2026121005">
+<script src="theme.js?v=2026121005"></script>
 </head>
 <body>
 <header class="appbar">
@@ -248,7 +248,7 @@
     <li>Open GitHub's <a id="tokenLink" href="#" target="_blank" rel="noopener">fine-grained token form</a>.</li>
     <li>Set <strong>Resource owner</strong> to <strong id="tokenOwner"></strong>, not your own account. This is the usual cause of a "cannot see" error.</li>
     <li>Under Repository access choose <strong>Only select repositories</strong> and pick <strong id="tokenRepo"></strong>.</li>
-    <li>Give it <strong>Issues: Read and write</strong> and <strong>Contents: Read-only</strong>. <strong>Actions: Read-only</strong> is optional and lets the overview show the last scheduled run. Nothing else.</li>
+    <li>Give it <strong>Issues: Read and write</strong> and <strong>Contents: Read-only</strong>. To save policy changes from the editor, give it <strong>Contents: Read and write</strong> and <strong>Pull requests: Read and write</strong> instead. <strong>Actions: Read-only</strong> is optional and lets the overview show the last scheduled run. Nothing else.</li>
     <li>Paste it below.</li>
   </ol>
   <label class="field field--text">
@@ -421,7 +421,7 @@
 
 <div class="snackbar" id="snackbar" role="status"></div>
 
-<script src="validate.js?v=2026121004"></script>
-<script src="app.js?v=2026121004"></script>
+<script src="validate.js?v=2026121005"></script>
+<script src="app.js?v=2026121005"></script>
 </body>
 </html>

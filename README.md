@@ -22,7 +22,7 @@ Every feed refuses entries that touch the never-block list in `docs/policy.json`
 
 ## Connecting GitHub
 
-Select **Connect GitHub** in the console header once per browser and paste a fine-grained personal access token limited to this repository with **Issues: Read and write** and **Contents: Read-only**. **Actions: Read-only** is optional; with it the Overview also shows when the scheduled workflow last ran. The token is stored only in that browser and sent only to api.github.com. While connected, requests are submitted automatically as you and their result is shown in the console. Without a connection the console opens a prefilled GitHub issue for block requests and purges instead and you select **Create** there; the Overview, the IOC viewer, the feed aggregator, BGP ASN and the policy editor need a connection.
+Select **Connect GitHub** in the console header once per browser and paste a fine-grained personal access token limited to this repository with **Issues: Read and write** and **Contents: Read-only**. To save policy changes from the policy editor it needs **Contents: Read and write** and **Pull requests: Read and write** instead. **Actions: Read-only** is optional; with it the Overview also shows when the scheduled workflow last ran. The token is stored only in that browser and sent only to api.github.com. While connected, requests are submitted automatically as you and their result is shown in the console. Without a connection the console opens a prefilled GitHub issue for block requests and purges instead and you select **Create** there; the Overview, the IOC viewer, the feed aggregator, BGP ASN and the policy editor need a connection.
 
 ## Overview
 
@@ -71,11 +71,18 @@ Imported and ASN feeds are not checked against the widest-range limit, since pub
 
 ## Policy editor
 
-The policy version in the header shows which version of the never-block policy is active. For someone allowed to change it (repository administrators, as shipped), hovering it turns it into **Edit policy**; the same editor opens from **Edit policy** on the never-block card under **Blocking**.
+The policy version in the header shows which version of the never-block policy is active. Once GitHub is connected, hovering it turns it into **Edit policy**; the same editor opens from **Edit policy** on the never-block card under **Blocking**. The editor is offered to everyone who is connected, because a save does not write anything by itself: it opens a pull request.
 
-The editor is a set of tables, edited in place like the IOC viewer: the never-block list, the limits, block durations, categories, sources, feed names, and earlier versions. There is no JSON to write. **Save** sends the change as a request; the workflow checks it, commits it to `docs/policy.json` as the next version, and the header shows the new version as soon as the request is applied. Every version is kept, and **Versions** loads an earlier one into the editor so it can be saved as the newest. Which feeds exist cannot be changed from the editor.
+The editor is a set of tables, edited in place like the IOC viewer: the never-block list, the limits, block durations, categories, sources, feed names, and earlier versions. There is no JSON to write. Every version is kept, and **Versions** loads an earlier one into the editor so it can be saved as the newest. Which feeds exist cannot be changed from the editor.
 
-If two people edit at once, the second save is refused and nothing is lost: reload and repeat the change.
+**Save** does three things as you, with your token: it creates a branch named `edl-policy/...`, commits the next version of `docs/policy.json` to it, and opens a pull request. The `EDL policy change` workflow then checks the pull request and settles it without anyone having to look at it:
+
+- If it comes from an account with write access to the repository, changes `docs/policy.json` and nothing else, is exactly one version on from the current policy, and passes the same checks every request is validated with, the workflow merges it, keeps both versions in the history, removes the branch, and the pull request ends closed as merged. The header shows the new version as soon as that has happened.
+- Otherwise the workflow comments the reason on the pull request, closes it without merging and removes the branch, and the console shows the reason. The policy is unchanged.
+
+So who can change the policy is decided by GitHub: creating the branch already needs write access to the repository, and the workflow checks the author's permission again before merging. A pull request from a fork, or from an account that can only read, is closed with an explanation. The pull request is the record of who changed what.
+
+If two people edit at once, the second pull request is closed because it no longer follows the current version, and nothing is lost: reload and repeat the change.
 
 ## How a request is processed
 
@@ -86,14 +93,50 @@ If two people edit at once, the second save is refused and nothing is lost: relo
 
 ## Setup
 
-The page is served by GitHub Pages, but every write to the feeds is made by a GitHub Actions workflow that signs in to Azure. So the Azure side needs three things: an identity the workflow can sign in as, permission for that identity to write the feed blobs, and a network path from the runner to the storage account. The steps below set all of that up with the Azure CLI, then point the repository at it.
+The page is served by GitHub Pages, but every write to the feeds is made by a GitHub Actions workflow that signs in to Azure. So the Azure side needs three things: an identity the workflow can sign in as, permission for that identity to write the feed blobs, and a network path from the runner to the storage account. `deploy.sh` sets all of that up and points the repository at it. The numbered steps after it do the same by hand, and are the reference for what the script does.
+
+### Deploy with the script
+
+```bash
+./deploy.sh
+```
+
+It asks for the names (your copy of the repository, subscription, resource group, storage account, containers, how the workflow reaches storage), shows the plan, and waits for a yes. Then it creates what is missing: the resource group, the storage account with its two containers, optionally a network security perimeter with the storage account inside it and a rule for the ranges your firewall fetches from, the managed identity with its GitHub federated credential, the role assignments, the `edl-feeds` environment limited to the default branch, the repository variables, and GitHub Pages from `/docs`. It finishes with the console's address, the feed URLs and the few things left for you.
+
+```bash
+./deploy.sh --dry-run
+```
+
+prints every command without looking anything up or running anything.
+
+**Running it again, or on top of a setup that already exists.** The script looks for each piece before creating it and reuses what it finds, so it can be run on a deployment made earlier by the script or by hand:
+
+- A storage account that exists is used as it is. None of its settings are changed, whether the script created it earlier or you brought it. The same goes for an existing container (including whether it can be read without credentials), the `edl-feeds` environment and the Pages site.
+- Feed blobs are never overwritten or emptied. The script uploads an empty `temporary.txt` and `permanent.txt` only where they are missing, and if it cannot reach storage from where you are it leaves that to the workflow, which creates a missing feed blob the first time it runs.
+- An identity, federated credential, role definition or role assignment that is already there is kept. A federated credential for the `edl-feeds` environment with a different subject (the ID-stamped form some organizations need, see step 3) is left alone.
+- Repository variables are set to match your answers; one that already has the right value is not touched.
+- If you answered that the script should create the perimeter, a later run brings its profile, the rule for your firewall's ranges and the storage association in line with your answers. A perimeter you said already exists is never changed; the script only gives the identity its permission on the profile.
+
+Answers are saved in `.deploy.env` (names and choices only, nothing secret, not committed) and offered as defaults next time. To apply the saved answers again without being asked anything, for example after pulling a new version of this repository:
+
+```bash
+./deploy.sh --update
+```
+
+A value given in the environment wins over a saved one, so `EDL_FEED_READER_CIDRS="203.0.113.0/24, 198.51.100.7" ./deploy.sh --update` changes the ranges and nothing else.
+
+The script needs the Azure CLI and the GitHub CLI, both signed in, with the rights listed below. It does not edit `docs/policy.json` for you: set `repo` and your organization's ranges as described in step 7.
+
+### By hand
+
+The same setup with the Azure CLI and the GitHub CLI, one step at a time.
 
 You need:
 
 - Your own copy of this repository under your organization or account, with Actions and Issues enabled.
 - Azure CLI, signed in (`az login`) to the tenant that holds the feed storage account.
 - Owner, or Contributor plus User Access Administrator, on the resource group that holds the storage account (`edl-console-rg` below). The steps create role assignments.
-- Admin access to the GitHub repository. The GitHub steps use the GitHub CLI (`gh`); each one can also be done in the repository's Settings.
+- Admin access to the GitHub repository, and the GitHub CLI signed in (`gh auth login`). Each GitHub step can also be done in the repository's Settings.
 
 The names used below (`edl-console-rg`, `edl-console-identity`, `edl-console-nsp`, `edl-console-nsp-profile`, `ioc`, `edl-ledger`) are placeholders. Substitute your own.
 
@@ -146,7 +189,7 @@ az identity federated-credential delete -g $RG --identity-name $IDENT --name git
 
 ### 4. Create the containers and feed blobs
 
-Skip whatever already exists. These commands write to storage as you, so you need **Storage Blob Data Contributor** on the account yourself and must be on a network the storage account admits.
+Skip whatever already exists. The blob commands write to storage as you, so you need **Storage Blob Data Contributor** on the account yourself and must be on a network the storage account admits. They are optional: see below.
 
 ```bash
 az storage container create --account-name $STORAGE -n $CONTAINER --auth-mode login
@@ -159,7 +202,7 @@ az storage blob upload --account-name $STORAGE -c $CONTAINER -n temporary.txt -f
 az storage blob upload --account-name $STORAGE -c $CONTAINER -n permanent.txt -f empty.txt --auth-mode login
 ```
 
-The temporary and permanent blobs must exist before the first request: the workflow refuses to create them, so a mistyped name fails instead of writing to a file the firewall never reads. The two Isolation blobs and the ledger blob are created on first use.
+Uploading the two empty blobs only makes the feed URLs answer before the first request. The workflow creates any feed blob that is missing, empty, the first time it runs (a request or the hourly run), and creates the Isolation blobs and the ledger blob the same way. It never replaces a blob that exists. Because of that, check the `EDL_BLOB_*` variables in step 7 against the URLs the firewall reads: a mistyped name now produces a new blob instead of an error.
 
 ### 5. Let the identity write the feeds
 
@@ -269,11 +312,12 @@ gh api -X POST repos/$REPO/pages -f 'source[branch]=main' -f 'source[path]=/docs
 
 In Settings → Pages, set the visibility to **Private** if your plan offers it (GitHub Enterprise Cloud), so only people with read access to the repository can open the console. On other plans the page is public. It holds no credential and cannot write anything by itself, but it does show your never-block list.
 
-Who may do what is decided by repository permission, set in `.github/edl/access.json`. As shipped, anyone with write access to the repository can use every feed and change the imported and ASN feeds, and only repository administrators can change the policy.
+Who may do what is decided by repository permission, set in `.github/edl/access.json`. As shipped, anyone with write access to the repository can use every feed and change the imported and ASN feeds. The policy has no entry there: a policy change is a pull request, which needs write access to open and is merged only for an author with write access.
 
-The policy editor works by letting the workflow commit `docs/policy.json` to the default branch, and the IOC viewer and Overview by letting it commit to the `edl-state` branch. Both workflows already ask for the permission they need (`contents: write`; the request workflow also `pages: write`, to ask Pages to rebuild after a policy save). Two repository settings can get in the way:
+The policy editor works through pull requests that the `EDL policy change` workflow merges, and the IOC viewer and Overview by letting the other two workflows commit to the `edl-state` branch. Each workflow asks for the permission it needs. Three repository settings can get in the way:
 
-- **Branch protection or a ruleset on the default branch.** If it requires pull requests or reviews, the workflow's commit is refused and the editor reports that the policy was not changed. Either allow GitHub Actions to bypass the rule for that branch, or leave the rule as it is and keep changing `docs/policy.json` by pull request. To take the editor away from everyone, set `"policy": { "min_permission": "admin", "enabled": false }` in `access.json`.
+- **Branch protection or a ruleset on the default branch.** A rule that requires an approving review or a status check before merging also stops the workflow's merge: the pull request is closed with a note saying so and the policy is unchanged. Either add GitHub Actions to the ruleset's bypass list, or leave the rule as it is, switch the editor off with `"policy": { "enabled": false }` in `access.json`, and keep changing `docs/policy.json` by reviewed pull request. A rule that only blocks direct pushes and force pushes does not get in the way. More in [EDL-SETUP.md](EDL-SETUP.md#branch-protection-and-the-policy-editor). `deploy.sh` reports such rules; it does not change them.
+- **Merge methods.** The workflow squashes, and falls back to a merge commit or a rebase if squashing is switched off. At least one must be allowed, which is GitHub's default.
 - **An organization policy that makes the workflow token read-only** and forbids workflows from raising it. The snapshot and the policy editor both need it lifted for this repository.
 
 The scheduled workflow fetches imported lists and the registries' files from the internet. A GitHub-hosted runner can do that as it is; a self-hosted runner needs outbound HTTPS.
@@ -295,7 +339,7 @@ The scheduled workflow fetches imported lists and the registries' files from the
 3. Submit one test indicator to the Temporary IOC feed with a 1 hour duration. The console should report it applied within about a minute, `temporary.txt` should contain it, and the **IOC viewer** should list it.
 4. Remove it again in the IOC viewer, or let it expire.
 5. Open **Feed aggregator**, import any small public list of IP addresses with a 24 hour interval, and check that `<name>.txt` appears in the feed container and on the Overview. Remove it again, and check that the blob is gone.
-6. As a repository administrator, hover the policy version in the header, open the editor, change a description on the never-block list and select **Save**. The header should show the next version, and `docs/policy.json` on the default branch should have a new commit. If the save is refused with a note about branch protection, see step 7.
+6. With a token that has Contents and Pull requests set to Read and write, hover the policy version in the header, open the editor, change a description on the never-block list and select **Save**. A pull request named `[EDL] Policy · version 2` should appear, be merged by the `EDL policy change` workflow within about a minute and end closed, with its branch gone; the header should show the next version. If the pull request is closed with a note that it could not be merged, see the branch protection point in step 7.
 
 Finally, point each Palo Alto EDL object at its blob's URL. How the firewall is admitted to the storage account is outside this repository.
 

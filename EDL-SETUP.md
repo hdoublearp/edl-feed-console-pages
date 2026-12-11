@@ -5,20 +5,20 @@
 1. `docs/` is the GitHub Pages site. It validates entries in the browser and opens a prefilled issue in this repo. Users are identified by the GitHub org account they are already signed in with; the page holds no token and no Azure credential.
 2. `.github/workflows/edl-request.yml` runs when the issue is opened. `edl.py` checks the author's permission on this repository against `.github/edl/access.json`, re-validates every entry against `docs/policy.json`, and only then signs in to Azure with the workflow's federated identity and appends to the feed blob. The result is commented on the issue, which is then closed and labelled (`edl:applied`, `edl:rejected`, `edl:denied`).
 3. `.github/workflows/edl-prune.yml` runs hourly and removes expired entries from the Temporary IOC and Isolation feeds, using a ledger blob (`edl-ledger.json`) that records who added what, when, and until when. The same run then fetches the imported feeds whose interval has passed, rebuilds the ASN feeds if their daily time has come round, and publishes the snapshot the console reads.
-4. Three more kinds of request go through the same issue-and-workflow path: an `edit` from the IOC viewer, a `source` change from the feed aggregator or BGP ASN dialog, and a `policy` save from the policy editor.
+4. Two more kinds of request go through the same issue-and-workflow path: an `edit` from the IOC viewer and a `source` change from the feed aggregator or BGP ASN dialog. A policy change takes a different path: the policy editor opens a pull request, and `.github/workflows/edl-policy.yml` checks it and merges or closes it (see [below](#overview-imported-feeds-asn-feeds-and-the-policy-editor)).
 
 If any entry in a request is malformed or protected, the whole request is refused and nothing is written.
 
 ## One-time setup
 
-The README has a [step-by-step walkthrough](README.md#setup) with the Azure CLI and GitHub CLI commands for everything in this section. What follows is the summary.
+`./deploy.sh` does everything in this section except editing `docs/policy.json`, and can be run again on an existing setup (`./deploy.sh --update` re-applies the saved answers without asking). The README describes it and has a [step-by-step walkthrough](README.md#setup) of the same setup by hand. What follows is the summary.
 
 **Azure**
 
 - Create an app registration (or user-assigned managed identity) for the workflow.
 - Add a federated credential: issuer `https://token.actions.githubusercontent.com`, subject `repo:YOUR-ORG/edl-console:environment:edl-feeds` (some organizations issue an ID-stamped subject, `repo:YOUR-ORG@<ORG_ID>/edl-console@<REPO_ID>:environment:edl-feeds`, and reject the plain form; if sign-in fails with a subject mismatch, copy the subject from the error), audience `api://AzureADTokenExchange`.
 - Grant it **Storage Blob Data Contributor** on the feed container (and the ledger container if separate). Nobody else needs write access. The role includes blob delete, which removing an imported or ASN feed uses.
-- The feed blobs must already exist. The workflow refuses to create one, so a mistyped blob name fails instead of silently writing to a file the firewall does not read. The exception is a feed marked `create_if_missing` in `docs/policy.json` (Isolation), which is created on its first request.
+- The feed blobs do not have to exist. The workflow creates each missing one, empty, the first time it runs, and never replaces one that is there. Make sure the `EDL_BLOB_*` variables name the blobs the firewall reads: a mistyped name creates a new blob instead of failing.
 
 **GitHub repo**
 
@@ -55,12 +55,11 @@ The README has a [step-by-step walkthrough](README.md#setup) with the Azure CLI 
   "perm": { "min_permission": "write" },
   "isolation": { "min_permission": "write" },
   "purge": { "min_permission": "write" },
-  "sources": { "min_permission": "write" },
-  "policy": { "min_permission": "admin" }
+  "sources": { "min_permission": "write" }
 }
 ```
 
-A request is applied only if GitHub reports the issue author's permission on this repository as at least `min_permission` (`read`, `write` or `admin`; triage counts as read, maintain as write). Access is therefore managed entirely through the repo's collaborators and teams. A feed with no `min_permission` is admin-only. `purge` controls who may use the console's **Purge stale** button, `sources` who may change the imported and ASN feeds, and `policy` who may save from the policy editor. Adding `"enabled": false` to an entry switches it off for everyone. The console reads this file to decide what to offer, and the workflow checks every request against it again.
+A request is applied only if GitHub reports the issue author's permission on this repository as at least `min_permission` (`read`, `write` or `admin`; triage counts as read, maintain as write). Access is therefore managed entirely through the repo's collaborators and teams. A feed with no `min_permission` is admin-only. `purge` controls who may use the console's **Purge stale** button, and `sources` who may change the imported and ASN feeds. Adding `"enabled": false` to an entry switches it off for everyone. The policy editor has no minimum here, because a save is a pull request: GitHub decides who can open one from a branch of this repository (write access), and the workflow merges only for an author with write access. `"policy": { "enabled": false }` switches the editor off; every policy pull request is then closed. The console reads this file to decide what to offer, and the workflow checks every request against it again.
 
 ## Network access to the storage account
 
@@ -88,7 +87,7 @@ A runner in the storage account's own Azure region is never admitted: storage ig
 
 ## Hardening worth doing
 
-- Protect the default branch and add a CODEOWNERS rule for `.github/` and `docs/policy.json`. Anyone who can push to those can change who is authorized and what is protected. This is a choice between two ways of working: a rule that requires review on `docs/policy.json` also stops the policy editor's commit, unless GitHub Actions is allowed to bypass it. With the editor in use, the control is the `policy` entry in `access.json` (administrators only, as shipped) and the record is the request issue plus the commit.
+- Protect the default branch and add a CODEOWNERS rule for `.github/`. Anyone who can push there can change who is authorized and what the workflows do. For `docs/policy.json` there is a choice between two ways of working, described under [Branch protection and the policy editor](#branch-protection-and-the-policy-editor).
 - Pin `actions/checkout` in the workflows to a commit SHA.
 - If the ledger shares the feed container and that container is readable by the firewall or anonymously, set `EDL_LEDGER_CONTAINER` to a private one; the ledger contains usernames and reasons.
 - GitHub pauses scheduled workflows after 60 days without repo activity; if pruning stops, re-enable it from the Actions tab.
@@ -101,13 +100,38 @@ A runner in the storage account's own Azure region is never admitted: storage ig
 
 **ASN feeds (BGP ASN).** `asn-add`, `asn-remove`, `asn-refresh` and `asn-time`. For the AS numbers followed, the run downloads the five registries' `delegated-extended` files (each with mirrors, tried in order), finds the organization that holds each AS number, and collects every IPv4 and IPv6 block allocated or assigned to that organization. The files are tens of megabytes, which is why the scheduled jobs have a 20 minute limit. The daily rebuild happens on the first hourly run at or after the set time (UTC). If no registry can be reached, the feeds keep their contents; an AS number no registry lists gets an empty feed and a note.
 
-**Policy editor.** A `policy` request carries the whole edited policy and the version it was edited from. The workflow refuses it unless the author has the `policy` permission, the version matches the current one, and the result passes the same checks the validator needs; it then takes everything the editor does not offer (which feeds exist, whether they expire, their targets, `repo`, `marker`) from the current policy, raises `version` by one, records `updated_by` and `updated_at`, and commits `docs/policy.json` to the default branch. Each version is also kept on the `edl-state` branch as `policy-history/v<6 digits>.json`, with `policy-history/index.json` listing them. The first save therefore keeps the shipped policy as version 1.
+**Policy editor.** The editor is offered to every connected account. A save is made with the user's own token: a branch `edl-policy/v<next>-<login>-<stamp>` off the default branch, one commit that replaces `docs/policy.json` with the edited policy as the next version, and a pull request. `.github/workflows/edl-policy.yml` runs on `pull_request_target` for branches with that prefix and `edl.py policy-pr` settles the pull request:
 
-After a save the workflow asks GitHub Pages for a new build. Until that build is out, the published `policy.json` is one version behind; a connected console reads the file from the repository instead, so it is never behind. A request is always checked against the policy in the commit its workflow run checked out.
+1. The head branch must be in this repository (a fork is refused), the base must be the default branch, and GitHub must report the author's permission as write or higher.
+2. The commit may differ from the default branch in `docs/policy.json` and nothing else.
+3. The file must be the current version plus one and pass `policy_edit.check`, the same checks the validator needs. Everything the editor does not offer (which feeds exist, whether they expire, their targets, `repo`, `marker`) is taken from the current policy, and `updated_by` is set to the pull request's author whatever the file says.
+4. If the file is valid but not byte for byte what the workflow would store, the workflow commits the stored form to the branch and checks that commit again.
+5. It merges exactly the commit it checked (GitHub refuses the merge if the branch has moved), keeps the replaced and the new version on the `edl-state` branch as `policy-history/v<6 digits>.json` with `policy-history/index.json` listing them, comments a summary, and deletes the branch. The pull request ends closed as merged.
+
+Anything else ends with a comment giving the reason, the pull request closed unmerged and the branch deleted. The console follows the pull request and shows either the new version or that reason.
+
+**Why `pull_request_target`, and why that is safe here.** The workflow needs a token that can merge, which a `pull_request` run does not reliably have. `pull_request_target` runs the workflow file and `edl.py` from the default branch, never from the pull request, and the job checks out the default branch only. The proposed policy is fetched through the API by commit and parsed as JSON; nothing from the pull request is executed, and its branch name and contents never reach a shell. The job has no Azure identity and does not use the `edl-feeds` environment. Do not add a step to that workflow that checks out or runs the pull request's code. Pull requests whose branch does not start with `edl-policy/` are ignored entirely, so ordinary reviewed pull requests, including ones that change `docs/policy.json` by hand, work as they always did.
+
+After the merge the workflow asks GitHub Pages for a new build. Until that build is out, the published `policy.json` is one version behind; a connected console reads the file from the repository instead, so it is never behind. A request is always checked against the policy in the commit its workflow run checked out.
+
+## Branch protection and the policy editor
+
+The policy workflow merges with the repository's own workflow token, so rules on the default branch apply to it like to anyone else.
+
+- **No rules, or rules that only block direct pushes, force pushes and deletion:** nothing to do. The merge is a pull request merge, so "require a pull request before merging" with zero required approvals is satisfied.
+- **Required approving reviews, required status checks, or required code owner review:** the merge is refused. The pull request is closed with a comment that says so, and the policy is unchanged. Choose one:
+  - Use a ruleset (Settings → Rules → Rulesets) instead of classic branch protection and add **GitHub Actions** to its bypass list. Workflows on the default branch can then merge, which for this repository means the three EDL workflows; pushing a workflow file there still needs a reviewed pull request.
+  - Keep the rules without a bypass and switch the editor off with `"policy": { "enabled": false }` in `.github/edl/access.json`. Policy changes are then ordinary reviewed pull requests against `docs/policy.json`.
+- **"Automatically delete head branches"** can be on or off; the workflow deletes the branch itself.
+- **Merge methods:** the workflow tries squash, then merge commit, then rebase. At least one must be allowed.
+
+`deploy.sh` looks at the default branch's rules and tells you if one of them will stop the merge. It does not change rules or bypass lists: that is a decision about who may change the repository, and it stays with an administrator.
+
+Who can get a policy merged is everyone with write access to the repository, the same people who can use the feeds as shipped. To keep policy changes to fewer people than that, use the second option above and a CODEOWNERS rule for `docs/policy.json`.
 
 ## Console connection and viewer snapshot
 
-The console needs a GitHub token in the browser to submit requests without a manual step and to read the viewer snapshot. Each user creates a fine-grained personal access token with the organization as resource owner, limited to this repository, with **Issues: Read and write** and **Contents: Read-only** (and optionally **Actions: Read-only**, which lets the Overview show the last scheduled run). If the organization requires approval for fine-grained tokens, an owner has to approve it. The request is still authorized by the token owner's permission on the repository, so a token grants nothing its owner lacks.
+The console needs a GitHub token in the browser to submit requests without a manual step and to read the viewer snapshot. Each user creates a fine-grained personal access token with the organization as resource owner, limited to this repository, with **Issues: Read and write** and **Contents: Read-only** (and optionally **Actions: Read-only**, which lets the Overview show the last scheduled run). Someone who saves policy changes needs **Contents: Read and write** and **Pull requests: Read and write**, to create the branch, the commit and the pull request. If the organization requires approval for fine-grained tokens, an owner has to approve it. The request is still authorized by the token owner's permission on the repository, so a token grants nothing its owner lacks.
 
 The workflows commit `state.json` to the `edl-state` branch after every change and each hourly cleanup. It lists what each blob holds, joined with the reason, expiry and requester from the ledger, plus every feed file with its size, the settings of the imported and ASN feeds, and the trend. It is committed only when something in it changed. Anyone with read access to the repository can read it. Do not protect that branch against the workflow token.
 
@@ -127,7 +151,7 @@ GitHub Pages lets browsers cache files for ten minutes. `docs/index.html` loads 
 
 ## Changing the rules
 
-Use the policy editor in the console, or edit `docs/policy.json` directly: protected ranges, widest allowed prefix (`min_prefix`), duration options, dropdown values, `max_entries`. The page and the workflow both read this file. If you edit it by hand, raise `version` by one so the editor's history stays in order. Adding or removing a feed is always done by hand (see Feeds above).
+Use the policy editor in the console, or edit `docs/policy.json` directly: protected ranges, widest allowed prefix (`min_prefix`), duration options, dropdown values, `max_entries`. The page and the workflow both read this file. If you edit it by hand, raise `version` by one so the editor's history stays in order, and use a branch name that does not start with `edl-policy/` so the pull request is left for people to review. Adding or removing a feed is always done by hand (see Feeds above).
 
 ## Tests
 

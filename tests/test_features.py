@@ -88,35 +88,78 @@ with tempfile.TemporaryDirectory() as d:
     state = lambda: json.loads((state_dir / "state.json").read_text())
 
     # ---------------------------------------------------------------- policy editor
+    # A save is a pull request from a branch in this repository that changes docs/policy.json
+    # only. Here a commit is a directory under the repository directory, named like its branch.
     v0 = shipped["version"]
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps(shipped, indent=1) + "\n")
     edited = json.loads(json.dumps(shipped))
-    edited["protected"].append({"group": "Partners", "cidr": "192.0.2.77", "label": "Partner VPN"})
+    edited["protected"].append({"group": "Partners", "cidr": "192.0.2.77", "label": " Partner VPN "})
     edited["max_entries"] = 123
     edited["feeds"] = edited["feeds"][:1]        # which feeds exist is not the editor's to change
-    save = {"v": 1, "action": "policy", "base_version": v0, "policy": edited}
+    edited["version"] = v0 + 1
+    edited["updated_by"] = "someone-else"        # the workflow records who opened the pull request
 
-    check("writer may not save the policy", run("check", tmp, "alice", save)[0] == "proceed=false")
-    check("admin may save the policy", run("check", tmp, "carol", save)[0] == "proceed=true")
+    def policy_pr(login, files, branch="edl-policy/v-test", perm=None, fork=False, base="main"):
+        """Open a pull request whose branch holds these files; returns (what was printed, what was done)."""
+        head = repo / branch
+        if head.exists():
+            import shutil
+            shutil.rmtree(head)
+        for path, text in files.items():
+            (head / path).parent.mkdir(parents=True, exist_ok=True)
+            (head / path).write_text(text if isinstance(text, str) else json.dumps(text))
+        event = tmp / "event.json"
+        event.write_text(json.dumps({"repository": {"default_branch": "main"}, "pull_request": {
+            "number": 12, "user": {"login": login}, "base": {"ref": base},
+            "head": {"ref": branch, "sha": branch, "repo": {"full_name": "stranger/r" if fork else "o/r"}}}}))
+        os.environ.update(GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY="o/r", EDL_DRY_RUN="1", EDL_REPO_DIR=str(repo))
+        os.environ["EDL_TEST_PERMISSION"] = perm or {"alice": "write", "carol": "admin"}.get(login, "none")
+        del edl.pr_log[:]
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            edl.cmd_policy_pr(edl.Policy.load())
+        return said.getvalue(), list(edl.pr_log)
+
+    live = lambda: json.loads(saved.read_text())
+    refused = lambda log: [e[0] for e in log] == ["closed"]
     rules = json.loads(edl.ACCESS_PATH.read_text())
-    off = tmp / "access.json"
-    off.write_text(json.dumps({**rules, "policy": {"min_permission": "admin", "enabled": False}}))
-    shipped_access, edl.ACCESS_PATH = edl.ACCESS_PATH, off
-    check("editor switched off refuses even an admin", run("check", tmp, "carol", save)[0] == "proceed=false")
-    edl.ACCESS_PATH = shipped_access
-    check("shipped access rules: policy is admin only, sources need write",
-          rules["policy"] == {"min_permission": "admin"} and rules["sources"] == {"min_permission": "write"})
-    check("stale base version refused", run("check", tmp, "carol", {**save, "base_version": v0 - 1})[0] == "proceed=false")
-    check("missing base version refused", run("check", tmp, "carol", {k: v for k, v in save.items() if k != "base_version"})[0] == "proceed=false")
+    check("shipped access rules: no policy entry, sources need write", "policy" not in rules and rules["sources"] == {"min_permission": "write"})
+    check("a request issue can no longer change the policy",
+          run("check", tmp, "carol", {"v": 1, "action": "policy", "base_version": v0, "policy": edited})[0] == "proceed=false")
+
+    said, log = policy_pr("alice", {"docs/policy.json": edited}, branch="feature/x")
+    check("other pull requests are left alone", log == [] and "ignoring" in said)
+    said, log = policy_pr("mallory", {"docs/policy.json": edited}, fork=True, perm="admin")
+    check("pull request from a fork refused", refused(log) and "branch in this repository" in log[0][2] and "git/refs" not in said)
+    check("pull request without write access refused", refused(policy_pr("mallory", {"docs/policy.json": edited}, perm="read")[1]))
+    check("pull request to another branch refused", refused(policy_pr("alice", {"docs/policy.json": edited}, base="dev")[1]))
+    said, log = policy_pr("alice", {"docs/policy.json": edited, ".github/workflows/x.yml": "on: push\n"})
+    check("pull request touching another file refused", refused(log) and ".github/workflows/x.yml" in log[0][2])
+    check("pull request touching only another file refused", refused(policy_pr("alice", {"docs/app.js": "x"})[1]))
+    check("pull request with no change refused", refused(policy_pr("alice", {"docs/policy.json": saved.read_text()})[1]))
+    check("not JSON refused", refused(policy_pr("alice", {"docs/policy.json": "{nope"})[1]))
+    check("wrong version refused", refused(policy_pr("alice", {"docs/policy.json": {**edited, "version": v0 + 5}})[1])
+          and refused(policy_pr("alice", {"docs/policy.json": {**edited, "version": v0}})[1]))
     bad = json.loads(json.dumps(edited))
     bad["protected"][0]["cidr"] = "not-an-address"
-    check("invalid range refused", run("check", tmp, "carol", {**save, "policy": bad})[0] == "proceed=false")
-    check("nothing saved by a writer", run("apply", tmp, "alice", save) and not saved.exists())
+    said, log = policy_pr("alice", {"docs/policy.json": bad})
+    check("invalid range refused with the reason", refused(log) and "not-an-address" in log[0][2])
+    off = tmp / "access.json"
+    off.write_text(json.dumps({**rules, "policy": {"enabled": False}}))
+    shipped_access, edl.ACCESS_PATH = edl.ACCESS_PATH, off
+    check("editor switched off refuses everyone", refused(policy_pr("carol", {"docs/policy.json": edited})[1]))
+    edl.ACCESS_PATH = shipped_access
+    check("refusals changed nothing", live() == shipped and not (state_dir / "policy-history").exists())
+    check("a refused pull request is closed and its branch removed", "PATCH /repos/o/r/pulls/12" in said and "DELETE /repos/o/r/git/refs/heads/edl-policy/v-test" in said)
 
-    _, said = run("apply", tmp, "carol", save)
-    new = json.loads(saved.read_text()) if saved.exists() else {}
-    check("save is labelled applied", label(said) == "edl:applied")
-    check("save bumps the version", new.get("version") == v0 + 1 and new.get("updated_by") == "carol")
-    check("save keeps the edit", new.get("max_entries") == 123 and any(p["cidr"] == "192.0.2.77/32" or p["cidr"] == "192.0.2.77" for p in new.get("protected", [])))
+    said, log = policy_pr("alice", {"docs/policy.json": edited})
+    new = live()
+    check("a writer's valid pull request is merged", [e[0] for e in log] == ["merged", "done"] and "PATCH /repos/o/r/pulls/12" not in said)
+    check("the merged branch is removed", "DELETE /repos/o/r/git/refs/heads/edl-policy/v-test" in said)
+    check("save bumps the version and records who opened it", new.get("version") == v0 + 1 and new.get("updated_by") == "alice")
+    check("what is merged is the checked form", saved.read_text() == edl.policy_text(new) and new["protected"][-1]["label"] == "Partner VPN")
+    check("save keeps the edit", new.get("max_entries") == 123 and any(p["cidr"] == "192.0.2.77" for p in new.get("protected", [])))
     check("save cannot drop feeds", [f["id"] for f in new.get("feeds", [])] == [f["id"] for f in shipped["feeds"]])
     check("save keeps what the editor does not offer", new.get("repo") == shipped["repo"] and new.get("marker") == shipped["marker"])
     index = json.loads((state_dir / "policy-history" / "index.json").read_text())
@@ -124,25 +167,28 @@ with tempfile.TemporaryDirectory() as d:
     kept = json.loads((state_dir / "policy-history" / f"v{v0:06d}.json").read_text())
     check("history keeps the replaced version whole", kept["policy"] == shipped)
     kept = json.loads((state_dir / "policy-history" / f"v{v0 + 1:06d}.json").read_text())
-    check("history keeps the new version with its author", kept["policy"] == new and kept["saved_by"] == "carol")
+    check("history keeps the new version with its author", kept["policy"] == new and kept["saved_by"] == "alice")
 
     check("new version is what requests are checked against",
           run("check", tmp, "alice", {"v": 1, "feed": "temp", "ttl_hours": 24, "category": "c2", "source": "siem", "ticket": "",
                                       "reason": "test", "entries": ["192.0.2.77"]})[0] == "proceed=false")
-    _, said = run("apply", tmp, "carol", save)
-    check("a second save from the old version is refused", label(said) == "edl:rejected" and json.loads(saved.read_text())["version"] == v0 + 1)
+    check("a second save from the old version is refused", refused(policy_pr("carol", {"docs/policy.json": edited})[1]) and live()["version"] == v0 + 1)
 
-    # A run whose checkout is older than the branch must not replace what it has not seen.
-    stale = edl.Policy(shipped)
-    with contextlib.redirect_stdout(io.StringIO()) as said:
-        edl.apply_policy(stale, 7, "carol", {"data": edl.policy_edit.check(edited, shipped, edl.Policy)})
-    check("stale checkout does not overwrite", label(said.getvalue()) == "edl:rejected" and json.loads(saved.read_text())["version"] == v0 + 1)
+    # The branch moving between the check and the merge: the stored-form commit fails, nothing merges.
+    real_commit = edl.pr_commit
+    edl.pr_commit = lambda *a: None
+    check("a branch that moves while being checked is refused",
+          refused(policy_pr("alice", {"docs/policy.json": {**edited, "version": v0 + 2}})[1]) and live()["version"] == v0 + 1)
+    edl.pr_commit = real_commit
+    real_merge = edl.pr_merge
+    edl.pr_merge = lambda *a: False
+    check("a merge the repository refuses closes the pull request", refused(policy_pr("alice", {"docs/policy.json": {**edited, "version": v0 + 2}})[1]))
+    edl.pr_merge = real_merge
 
-    restore = {"v": 1, "action": "policy", "base_version": v0 + 1, "policy": shipped}
-    _, said = run("apply", tmp, "carol", restore)
-    now = json.loads(saved.read_text())
+    said, log = policy_pr("carol", {"docs/policy.json": edl.policy_text({**shipped, "version": v0 + 2, "updated_by": "carol", "updated_at": "2026-01-02T03:04:05Z"})})
+    now = live()
     check("restoring an old version makes a new one", now["version"] == v0 + 2 and now["max_entries"] == shipped["max_entries"]
-          and len(now["protected"]) == len(shipped["protected"]))
+          and len(now["protected"]) == len(shipped["protected"]) and now["updated_at"] == "2026-01-02T03:04:05Z")
 
     # ---------------------------------------------------------------- imported feeds
     WEB["https://feeds.example/bad.txt"] = "# comment\n45.9.148.3\n45.9.148.3\n198.18.1.1\n10.0.0.0/8\n45.155.206.0/24 ; note\nnot an ip\n"

@@ -38,8 +38,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     outputs:
@@ -58,8 +57,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     outputs:
@@ -78,8 +76,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     outputs:
@@ -98,8 +95,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     outputs:
@@ -118,8 +114,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     outputs:
@@ -138,8 +133,7 @@ jobs:
     timeout-minutes: 15
     environment: edl-feeds
     permissions:
-      contents: write   # the snapshot on edl-state; a saved policy to docs/policy.json on the default branch
-      pages: write      # asks Pages to rebuild after a policy save
+      contents: write   # the snapshot on the edl-state branch
       issues: write
       id-token: write
     steps:

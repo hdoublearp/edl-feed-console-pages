@@ -213,11 +213,13 @@ with tempfile.TemporaryDirectory() as d:
 
     run("check", tmp, "alice", {**base, "entries": ["45.155.205.233"]})
     os.environ["EDL_BLOB_TEMP"] = "missing.txt"
-    try:
-        edl.cmd_apply(policy)  # reuses the event from the check just above
-        check("missing feed blob must fail", False)
-    except SystemExit:
-        pass
+    edl.cmd_apply(policy)  # reuses the event from the check just above
+    check("a missing feed blob is created by the request", blob("missing.txt") == "45.155.205.233\n")
+    os.environ["EDL_BLOB_PERM"] = "notyet.txt"
+    before = blob("missing.txt")
+    edl.cmd_prune(policy)
+    check("a scheduled run creates missing feed blobs empty", blob("notyet.txt") == "")
+    check("and leaves existing ones as they are", blob("missing.txt") == before)
 
 now = 1_800_000_000
 rules = [{"name": "AllowInboundOrg"}, {"name": "AllowInboundFirewall"},

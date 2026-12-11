@@ -423,13 +423,15 @@
   /* ---------- What the connected account may do ---------- */
   // Read from GitHub: the account's permission on the repository against the minimum
   // .github/edl/access.json asks for. This only decides what the page offers; the
-  // workflow checks every request again.
+  // workflow checks every request again. The policy editor has no minimum of its own: a
+  // save is a pull request, so anyone connected may open the editor and GitHub and the
+  // policy workflow decide whether their change gets in.
   const RANK = { none: 0, read: 1, write: 2, admin: 3 };
   let budget = null;
-  let me = { rank: 0, role: '', need: { policy: 'admin', sources: 'write' }, can: {} };
+  let me = { rank: 0, role: '', need: { policy: 'pr', sources: 'write' }, can: {} };
 
   async function loadAccess() {
-    me = { rank: 0, role: '', need: { policy: 'admin', sources: 'write' }, can: {} };
+    me = { rank: 0, role: '', need: { policy: 'pr', sources: 'write' }, can: {} };
     if (token) {
       try {
         const res = await api('/repos/' + policy.repo);
@@ -441,20 +443,19 @@
       } catch (e) { /* offline: offer nothing that needs a permission */ }
       const access = await repoJson('.github/edl/access.json', '');
       if (access.ok) {
-        ['policy', 'sources'].forEach((k) => {
-          const rule = access.data[k] || {};
-          // As the workflow does: anything unclear means admin only, "none" still needs repository access.
-          me.need[k] = rule.enabled === false ? 'off' : rule.min_permission === 'none' ? 'read' : RANK[rule.min_permission] ? rule.min_permission : 'admin';
-        });
+        const rule = access.data.sources || {};
+        // As the workflow does: anything unclear means admin only, "none" still needs repository access.
+        me.need.sources = rule.enabled === false ? 'off' : rule.min_permission === 'none' ? 'read' : RANK[rule.min_permission] ? rule.min_permission : 'admin';
+        if ((access.data.policy || {}).enabled === false) me.need.policy = 'off';
       }
     }
-    const may = (k) => me.need[k] !== 'off' && me.rank >= RANK[me.need[k]];
-    me.can = { policy: may('policy'), sources: may('sources') };
+    me.can = { policy: Boolean(token) && me.need.policy !== 'off',
+      sources: me.need.sources !== 'off' && me.rank >= RANK[me.need.sources] };
     showAccess();
   }
 
   function showAccess() {
-    // Whoever may change the policy gets the editor: on hovering the version pill, and from the policy card.
+    // Anyone connected gets the editor: on hovering the version pill, and from the policy card.
     $('policyStatus').disabled = !me.can.policy;
     $('policyStatus').classList.toggle('status--edit', !!me.can.policy);
     $('polEditBtn').hidden = !me.can.policy;
@@ -1143,7 +1144,7 @@
     row('This page', location.origin + location.pathname);
     row('Connected as', token ? (login ? '@' + login : 'a GitHub token') + (me.role ? ' · ' + me.role + ' access' : '') : 'not connected');
     row('Policy', 'version ' + policy.version + (policy.updated_by ? ', saved by ' + policy.updated_by + ' ' + fmtDate(policy.updated_at) : ''));
-    row('Policy changes need', me.need.policy === 'off' ? 'a commit (the editor is switched off)' : me.need.policy + ' access');
+    row('Policy changes', me.need.policy === 'off' ? 'by commit only (the editor is switched off)' : 'by pull request, checked and merged automatically; needs write access');
     row('Snapshot last changed', snapshot ? fmtWhen(snapshot.generated_at) : '');
     if (ov.run) row('Last scheduled run', fmtWhen(ov.run.at) + ' · ' + ov.run.result);
     row('Expiry and feed refresh', 'every hour, by the scheduled workflow');
@@ -1368,8 +1369,8 @@
 
   /* ---------- Policy editor ---------- */
   // A table per part of the policy, edited in place like the IOC viewer. Nothing is
-  // sent until Save: that is a request like any other, which the workflow checks, commits
-  // as the next version of docs/policy.json and keeps in the history on the edl-state branch.
+  // sent until Save: that opens a pull request which the policy workflow checks, merges as
+  // the next version of docs/policy.json and keeps in the history on the edl-state branch.
   const pe = { tab: 'protected', draft: null, orig: null, history: [], filter: '' };
   const idCols = [{ f: 'id', h: 'Short name (stored with each request)', c: 'cell--m' }, { f: 'label', h: 'Shown as', c: 'cell--l' }];
   const PTABS = [
@@ -1540,7 +1541,7 @@
 
   async function openPolicyEditor() {
     if (!token) { $('connectDialog').showModal(); snack('Connect GitHub to edit the policy.'); return; }
-    if (!me.can.policy) { snack(me.need.policy === 'off' ? 'The policy editor is switched off in access.json.' : 'Changing the policy needs ' + me.need.policy + ' access to ' + policy.repo + '.'); return; }
+    if (!me.can.policy) { snack('The policy editor is switched off in access.json.'); return; }
     const current = await refreshPolicy();
     if (!current) { snack('Could not load the policy from the repository; the token needs Contents: Read-only.'); return; }
     await loadHistory();
@@ -1551,29 +1552,94 @@
     if (!$('polDialog').open) $('polDialog').showModal();
   }
 
-  function savePolicy() {
+  // A save is a pull request: a branch off the default branch, the next version of
+  // docs/policy.json committed to it, and a pull request the policy workflow checks, merges
+  // and closes (or closes with the reason). The page only follows it.
+  const b64 = (text) => { let bin = ''; new TextEncoder().encode(text).forEach((c) => { bin += String.fromCharCode(c); }); return btoa(bin); };
+
+  async function savePolicy() {
     $('polError').hidden = true;
     const base = pe.orig.version;
-    const title = '[EDL] Policy · version ' + (base + 1);
-    const body = requestBody('**Action:** save the policy as version ' + (base + 1) + ' · **Replaces:** version ' + base,
-      { v: 1, action: 'policy', base_version: base, policy: pe.draft }, true);
-    if (body.length > 60000) {
-      $('polError').textContent = 'The policy is too large to send as one request (' + body.length + ' of 60000 characters). Shorten descriptions or remove rows.';
-      $('polError').hidden = false;
+    const next = base + 1;
+    const repo = '/repos/' + policy.repo;
+    const doc = Object.assign(copy(pe.draft), { version: next, updated_by: login || '', updated_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z') });
+    const steps = ['Creating a branch', 'Opening the pull request', 'Workflow checking the policy', 'Merging', 'Done'];
+    const result = $('progressResult');
+    const link = $('progressLink');
+    result.hidden = true; result.classList.remove('is-bad'); link.hidden = true;
+    $('progressTitle').textContent = 'Policy · version ' + next;
+    progress(steps, 0);
+    $('progressDialog').showModal();
+    const fail = (i, msg) => { progress(steps, i, true); result.textContent = msg; result.classList.add('is-bad'); result.hidden = false; };
+    const needs = ' The token needs Contents: Read and write and Pull requests: Read and write, and the account needs write access to ' + policy.repo + '.';
+    const json = async (path, opts) => { const res = await api(path, opts); return { ok: res.ok, status: res.status, data: res.ok ? await res.json() : null }; };
+
+    let branch = '';
+    let pr;
+    try {
+      const info = await json(repo);
+      const head = info.ok ? await json(repo + '/git/ref/heads/' + encodeURIComponent(info.data.default_branch)) : info;
+      if (!head.ok) { fail(0, 'Could not read the default branch (HTTP ' + head.status + ').'); return; }
+      const name = 'edl-policy/v' + next + '-' + (login || 'console').replace(/[^A-Za-z0-9-]/g, '') + '-' + Date.now().toString(36);
+      const made = await json(repo + '/git/refs', { method: 'POST', body: { ref: 'refs/heads/' + name, sha: head.data.object.sha } });
+      if (!made.ok) { fail(0, 'GitHub refused the branch (HTTP ' + made.status + ').' + needs); return; }
+      branch = name;
+      const file = await json(repo + '/contents/docs/policy.json?ref=' + encodeURIComponent(branch));
+      const put = file.ok ? await json(repo + '/contents/docs/policy.json', { method: 'PUT', body: {
+        message: 'Policy version ' + next, content: b64(JSON.stringify(doc, null, 1) + '\n'), branch, sha: file.data.sha } }) : file;
+      if (!put.ok) throw new Error('GitHub refused the commit (HTTP ' + put.status + ').' + needs);
+      progress(steps, 1);
+      const opened = await json(repo + '/pulls', { method: 'POST', body: {
+        title: '[EDL] Policy · version ' + next, head: branch, base: info.data.default_branch,
+        body: 'Saved from the EDL Feed Console policy editor' + (login ? ' by @' + login : '') + '. Replaces version ' + base +
+          '.\n\nThe policy workflow checks this change and merges it, or closes it with the reason. Nothing needs doing here.' } });
+      if (!opened.ok) throw new Error('GitHub refused the pull request (HTTP ' + opened.status + ').' + needs);
+      pr = opened.data;
+    } catch (e) {
+      // Nothing was opened: leave no branch behind.
+      if (branch) api(repo + '/git/refs/heads/' + branch, { method: 'DELETE' }).catch(() => {});
+      fail(branch ? 1 : 0, e.message && /GitHub refused/.test(e.message) ? e.message : 'Could not reach api.github.com.');
       return;
     }
-    sendRequest(title, body, null, async () => {
-      // The version on the header button and the request form follow at once.
-      let now = await refreshPolicy();
-      for (let i = 0; i < 3 && (!now || now.version === base); i++) { await sleep(2000); now = await refreshPolicy(); }
-      if (!now || now.version === base) { snack('Saved. Reload the page in a moment to see the new version.'); return; }
-      pe.orig = copy(now);
-      pe.draft = copy(pe.orig);
-      await loadHistory();
-      renderEditor();
-      snack('Policy version ' + now.version + ' is active.');
-      if (view === 'overview') renderServer();
-    }, ['Submitting request', 'Workflow authorizing and checking the policy', 'Committing the new version', 'Done']);
+    link.href = pr.html_url; link.hidden = false;
+    progress(steps, 2);
+
+    const started = Date.now();
+    let closed = null;
+    while (Date.now() - started < 12 * 60 * 1000) {
+      await sleep(4000);
+      try {
+        const cur = await json(repo + '/pulls/' + pr.number);
+        if (cur.ok && cur.data.state === 'closed') { closed = cur.data; break; }
+      } catch (e) { /* transient; keep polling */ }
+    }
+    if (!closed) { fail(2, 'No result after 12 minutes. Open the pull request to see the workflow run; if there is none, see EDL-SETUP.md.'); return; }
+
+    let comment = '';
+    for (let i = 0; i < 3 && !comment; i++) {      // the workflow comments just after it merges
+      try {
+        const all = await json(repo + '/issues/' + pr.number + '/comments?per_page=100');
+        if (all.ok && all.data.length) comment = all.data[all.data.length - 1].body;
+      } catch (e) { /* show the outcome without the detail */ }
+      if (!comment) await sleep(2000);
+    }
+    const text = comment.replace(/^#+\s*/gm, '').replace(/\*\*/g, '').replace(/```/g, '').replace(/`/g, '').replace(/\n{3,}/g, '\n\n').trim();
+    if (!closed.merged) { fail(2, text || 'The pull request was closed without being merged. The policy was not changed.'); return; }
+    progress(steps, 3);
+
+    // The version on the header button and the request form follow at once.
+    let now = await refreshPolicy();
+    for (let i = 0; i < 5 && (!now || now.version === base); i++) { await sleep(2000); now = await refreshPolicy(); }
+    progress(steps, steps.length);
+    result.textContent = text || 'Policy version ' + next + ' is active.';
+    result.hidden = false;
+    if (!now || now.version === base) { snack('Saved. Reload the page in a moment to see the new version.'); return; }
+    pe.orig = copy(now);
+    pe.draft = copy(pe.orig);
+    await loadHistory();
+    renderEditor();
+    snack('Policy version ' + now.version + ' is active.');
+    if (view === 'overview') renderServer();
   }
 
   function closePolicyEditor() {
