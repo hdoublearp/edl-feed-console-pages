@@ -602,7 +602,10 @@ def parse_request(body, policy):
         return parse_edit(req, feed, policy)
     ttl = req.get("ttl_hours")
     if feed["ttl"]:
-        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl not in policy.ttls:
+        # An expiring feed can offer "permanent" as one more duration (Isolation does):
+        # the request then says so with an explicit null, and the entry never expires.
+        permanent = feed.get("permanent_option") and "ttl_hours" in req and ttl is None
+        if not permanent and (isinstance(ttl, bool) or not isinstance(ttl, int) or ttl not in policy.ttls):
             raise Rejected("edl:rejected", "Block duration is not one of the allowed values.")
     else:
         ttl = None

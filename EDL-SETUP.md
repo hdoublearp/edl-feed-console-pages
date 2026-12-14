@@ -141,6 +141,8 @@ Viewer edits arrive as an `edit` request carrying indicators to remove, rows to 
 
 Feeds are defined in `docs/policy.json`. Each has an `id`, whether it expires (`ttl`), and optionally `exempt`: protected ranges that do not apply to that feed. Isolation exempts the organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) so internal hosts can be listed there; every other protection still applies to it. A new feed also needs an `EDL_BLOB_<ID>` variable, a line in both workflows' `env`, and an entry in `access.json`.
 
+A feed that expires can also carry `"permanent_option": true`, as Isolation does. Its duration list on the request form then ends with **Permanent**; such a request sends `ttl_hours: null`, needs the confirmation tick, and its entries have no expiry. Remove the key to take the choice away.
+
 A feed can carry `targets` instead of a blob of its own. Isolation has two, Inbound and Outbound, shown as checkboxes on the request form; a request must tick at least one, and its entries are written to each ticked target's blob, named by `EDL_BLOB_<FEED>_<TARGET>` and created on first use. The choice is stored on the ledger entry as `directions` and shown in the viewer's **Listed in** column. An entry leaves both blobs when it expires or is removed in the viewer. Rows cannot be added to such a feed from the viewer, since they would have no direction. Other feeds have no targets, and a request naming one for them is refused.
 
 The console's **Purge stale** button opens a purge request, which runs the hourly cleanup immediately. It removes only entries past their expiry from the expiring feeds.

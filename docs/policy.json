@@ -12,7 +12,7 @@
   "feeds": [
     {"id": "temp", "label": "Temporary IOC", "hint": "Auto-expires after the chosen duration", "ttl": true},
     {"id": "perm", "label": "Permanent IOC", "hint": "Stays blocked until manually removed", "ttl": false},
-    {"id": "isolation", "label": "Isolation", "hint": "Organization hosts allowed; inbound, outbound or both; auto-expires", "ttl": true,
+    {"id": "isolation", "label": "Isolation", "hint": "Organization hosts allowed; inbound, outbound or both; expires or permanent", "ttl": true, "permanent_option": true,
      "exempt": ["198.19.0.0/16", "198.18.0.0/16"],
      "targets": [{"id": "inbound", "label": "Inbound"}, {"id": "outbound", "label": "Outbound"}]}
   ],

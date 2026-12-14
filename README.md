@@ -16,7 +16,7 @@ The console follows the system light or dark setting; the button at the right of
 | --- | --- | --- | --- |
 | Temporary IOC | `temporary.txt` | Chosen duration, 1 hour to 90 days | |
 | Permanent IOC | `permanent.txt` | Never | Removed only by editing the blob |
-| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, 1 hour to 90 days | The organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) are allowed here and in no other feed. Each request must tick Inbound, Outbound or both, and its entries go to the matching blob or blobs. Each blob is created on the first request that uses it. |
+| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, 1 hour to 90 days, or permanent | Choosing **Permanent** as the duration keeps the entry until someone removes it, and asks for a confirmation tick. The organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) are allowed here and in no other feed. Each request must tick Inbound, Outbound or both, and its entries go to the matching blob or blobs. Each blob is created on the first request that uses it. |
 
 Every feed refuses entries that touch the never-block list in `docs/policy.json` (private, carrier-NAT, loopback and other special ranges, public DNS resolvers, and the organization's own ranges except in Isolation), and any range wider than /24 for IPv4 or /64 for IPv6.
 
@@ -55,7 +55,7 @@ The viewer reads a snapshot that the workflows publish after every change and af
 
 ## Expiry and purging
 
-Entries in Temporary IOC and Isolation are removed automatically once their block duration has passed. The cleanup runs hourly, so an entry can remain for up to an hour past its expiry. The same hourly run fetches the imported feeds that are due and, once a day, rebuilds the ASN feeds.
+Entries in Temporary IOC and Isolation are removed automatically once their block duration has passed. Isolation entries added as **Permanent** have no duration and stay until removed in the IOC viewer. The cleanup runs hourly, so an entry can remain for up to an hour past its expiry. The same hourly run fetches the imported feeds that are due and, once a day, rebuilds the ASN feeds.
 
 **Purge stale** in the console header runs the same cleanup immediately. It removes only entries that have already expired. Entries still inside their block duration, everything in the permanent feed, and entries added to a blob by hand are left alone.
 
