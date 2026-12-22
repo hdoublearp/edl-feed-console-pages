@@ -37,6 +37,8 @@ If any entry in a request is malformed or protected, the whole request is refuse
   | `EDL_BLOB_PERM` | permanent IOC blob name |
   | `EDL_BLOB_ISOLATION_INBOUND` | isolation inbound blob name |
   | `EDL_BLOB_ISOLATION_OUTBOUND` | isolation outbound blob name |
+  | `EDL_BLOB_PERIMETER` | optional; perimeter blob name, `perimeter.txt` when unset |
+  | `EDL_BLOB_ISOLATION_APPEXCEPTION` | optional; blob for Isolation's "Allow basic services" list, `appexception.txt` when unset |
   | `EDL_LEDGER_CONTAINER` | optional; a private container for the ledger (defaults to `EDL_CONTAINER`) |
   | `EDL_LEDGER_BLOB` | optional; defaults to `edl-ledger.json` |
   | `EDL_SOURCES_BLOB`, `EDL_METRICS_BLOB` | not needed; the settings of the imported and ASN feeds and the stored feed sizes are `edl-sources.json` and `edl-metrics.json` in the ledger container. To rename them, add the variable and a line for it in both workflows' `env` |
@@ -142,6 +144,10 @@ Viewer edits arrive as an `edit` request carrying indicators to remove, rows to 
 Feeds are defined in `docs/policy.json`. Each has an `id`, whether it expires (`ttl`), and optionally `exempt`: protected ranges that do not apply to that feed. Isolation exempts the organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) so internal hosts can be listed there; every other protection still applies to it. A new feed also needs an `EDL_BLOB_<ID>` variable, a line in both workflows' `env`, and an entry in `access.json`.
 
 A feed that expires can also carry `"permanent_option": true`, as Isolation does. Its duration list on the request form then ends with **Permanent**; such a request sends `ttl_hours: null`, needs the confirmation tick, and its entries have no expiry. Remove the key to take the choice away.
+
+A target can be marked `"optional": true`, as Isolation's `appexception` is. It is then an extra checkbox on the request form rather than one of the required choices: ticking it lists the same entries in that target's blob too (`EDL_BLOB_ISOLATION_APPEXCEPTION`, `appexception.txt` when the variable is unset), with the same expiry, and it never satisfies the "tick at least one" rule by itself. Its `label` is the checkbox's name and its `help` the text shown beside it; both can be changed in the policy editor.
+
+The Perimeter feed (`EDL_BLOB_PERIMETER`, `perimeter.txt` when unset) never expires and exempts the organization's own ranges, like Isolation. A deployment set up before these two blobs existed needs no new variable; the workflow creates them on its next run.
 
 A feed can carry `targets` instead of a blob of its own. Isolation has two, Inbound and Outbound, shown as checkboxes on the request form; a request must tick at least one, and its entries are written to each ticked target's blob, named by `EDL_BLOB_<FEED>_<TARGET>` and created on first use. The choice is stored on the ledger entry as `directions` and shown in the viewer's **Listed in** column. An entry leaves both blobs when it expires or is removed in the viewer. Rows cannot be added to such a feed from the viewer, since they would have no direction. Other feeds have no targets, and a request naming one for them is refused.
 

@@ -546,6 +546,8 @@ setvar EDL_BLOB_TEMP temporary.txt
 setvar EDL_BLOB_PERM permanent.txt
 setvar EDL_BLOB_ISOLATION_INBOUND isolationinbound.txt
 setvar EDL_BLOB_ISOLATION_OUTBOUND isolationoutbound.txt
+setvar EDL_BLOB_PERIMETER perimeter.txt
+setvar EDL_BLOB_ISOLATION_APPEXCEPTION appexception.txt
 if [ "$EDL_NETWORK" = a ]; then
   if [ "$DRY_RUN" = 1 ]; then REGION=$EDL_LOCATION; else REGION=$(az storage account show --ids "$STORAGE_ID" --query location -o tsv); fi
   setvar EDL_NSP_PROFILE_ID "$PROFILE_ID"
@@ -584,7 +586,7 @@ bold "Done"
 [ "$DRY_RUN" = 1 ] && note "Dry run: nothing was created or changed."
 note "Console:  $PAGES_URL"
 note "Feed URLs for the firewall's External Dynamic Lists (type IP List):"
-for blob in temporary.txt permanent.txt isolationinbound.txt isolationoutbound.txt; do
+for blob in temporary.txt permanent.txt perimeter.txt isolationinbound.txt isolationoutbound.txt appexception.txt; do
   note "  https://$STORAGE.blob.core.windows.net/$EDL_FEED_CONTAINER/$blob"
 done
 note "Feeds imported with Feed aggregator, and ASN feeds (as<number>.txt), appear in the same container."

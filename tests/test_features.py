@@ -87,6 +87,17 @@ with tempfile.TemporaryDirectory() as d:
     shipped = json.loads((ROOT / "docs" / "policy.json").read_text())
     state = lambda: json.loads((state_dir / "state.json").read_text())
 
+    # The checker: an option's name and help text can change; which lists a feed has cannot.
+    _sent = json.loads(json.dumps(shipped))
+    for _f in _sent["feeds"]:
+        if _f.get("targets"):
+            _f["targets"] = [{**t, "label": "Keep basics", "help": " Web and DNS stay open. ", "optional": False} if t.get("optional")
+                             else {**t, "label": "Sideways"} for t in _f["targets"]] + [{"id": "extra", "label": "Extra", "optional": True}]
+    _t = {t["id"]: t for t in next(f for f in edl.policy_edit.check(_sent, shipped, edl.Policy)["feeds"] if f["id"] == "isolation")["targets"]}
+    check("policy: an option's name and help text can change, nothing else about a feed's lists",
+          list(_t) == ["inbound", "outbound", "appexception"] and _t["inbound"]["label"] == "Inbound"
+          and _t["appexception"] == {"id": "appexception", "label": "Keep basics", "optional": True, "help": "Web and DNS stay open."})
+
     # ---------------------------------------------------------------- policy editor
     # A save is a pull request from a branch in this repository that changes docs/policy.json
     # only. Here a commit is a directory under the repository directory, named like its branch.
@@ -215,7 +226,7 @@ with tempfile.TemporaryDirectory() as d:
     row = next(f for f in snap["files"] if f["file"] == "threat-one.txt")
     check("snapshot lists the imported feed", row["kind"] == "imported" and row["entries"] == 2)
     check("snapshot lists the console's feeds",
-          next(f for f in snap["files"] if f["file"] == "temp.txt")["kind"] == "console" and len([f for f in snap["files"] if f["kind"] == "console"]) == 4)
+          next(f for f in snap["files"] if f["file"] == "temp.txt")["kind"] == "console" and len([f for f in snap["files"] if f["kind"] == "console"]) == 6)
     check("snapshot carries the source settings", snap["sources"]["imports"][0]["name"] == "threat-one" and snap["sources"]["asn_time"] == "00:00")
 
     # Not due yet: the hourly run leaves it alone. Due: it is fetched again.

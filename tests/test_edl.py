@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as d:
     (store / "temp.txt").write_text("198.51.100.7\n45.9.148.3/32  # old\n")
     (store / "perm.txt").write_text("")
     access = tmp / "access.json"
-    ACCESS = {"temp": {"min_permission": "write"}, "perm": {"min_permission": "admin"},
+    ACCESS = {"temp": {"min_permission": "write"}, "perm": {"min_permission": "admin"}, "perimeter": {"min_permission": "write"},
               "isolation": {"min_permission": "write"}, "purge": {"min_permission": "write"}}
     access.write_text(json.dumps(ACCESS))
     edl.ACCESS_PATH = access
@@ -213,6 +213,33 @@ with tempfile.TemporaryDirectory() as d:
     edl.cmd_prune(policy)
     check("expiry clears both lists",
           blob("isolationinbound.txt") == "198.18.4.20\n" and blob("isolationoutbound.txt") == "198.19.7.9\n")
+
+    # Perimeter: a permanent feed of its own, where the organization's ranges are allowed.
+    # Isolation's optional list ("Allow basic services"): the same entries, same expiry, in appexception.txt.
+    import ipaddress as _ip
+    _feeds = {f["id"]: f for f in json.loads((ROOT / "docs/policy.json").read_text())["feeds"]}
+    org = [str(_ip.ip_network(_feeds["isolation"]["exempt"][0]).network_address + n) for n in (61, 62, 63)]
+    check("perimeter and the optional list are in the policy", _feeds["perimeter"]["ttl"] is False
+          and _feeds["perimeter"]["exempt"] == _feeds["isolation"]["exempt"]
+          and [t["id"] for t in _feeds["isolation"]["targets"] if t.get("optional")] == ["appexception"])
+    run("apply", tmp, "alice", {**base, "feed": "perimeter", "entries": [org[0], "45.155.88.1"]})
+    check("perimeter takes organization and outside addresses", blob("perimeter.txt") == org[0] + "\n45.155.88.1\n")
+    check("perimeter still refuses private ranges", run("check", tmp, "alice", {**base, "feed": "perimeter", "entries": ["10.1.2.3"]}) == "proceed=false")
+    check("the optional list alone is not a direction",
+          run("check", tmp, "alice", {**iso, "directions": ["appexception"], "entries": [org[1]]}) == "proceed=false")
+    check("the optional list is refused on other feeds",
+          run("check", tmp, "alice", {**base, "directions": ["appexception"], "entries": ["45.155.88.2"]}) == "proceed=false")
+    inbound_before = blob("isolationinbound.txt")
+    run("apply", tmp, "alice", {**iso, "directions": ["appexception", "inbound"], "entries": [org[1]]})
+    run("apply", tmp, "alice", {**iso, "directions": ["outbound"], "entries": [org[2]]})
+    check("ticked: listed in the direction and in appexception.txt",
+          blob("appexception.txt") == org[1] + "\n" and org[1] in blob("isolationinbound.txt") and org[1] not in blob("isolationoutbound.txt"))
+    check("not ticked: not in appexception.txt", org[2] in blob("isolationoutbound.txt") and org[2] not in blob("appexception.txt"))
+    _entry = [e for e in json.loads(ledger_path.read_text())["entries"] if e["ip"] == org[1]][-1]
+    check("the ledger records it with the same expiry", _entry["directions"] == ["inbound", "appexception"] and _entry["expires_at"])
+    run("apply", tmp, "alice", None, body=edit("isolation", remove=[org[1], org[2]]))
+    check("removing the entry removes it from appexception.txt too",
+          blob("appexception.txt") == "" and blob("isolationinbound.txt") == inbound_before)
 
     run("check", tmp, "alice", {**base, "entries": ["45.155.205.233"]})
     os.environ["EDL_BLOB_TEMP"] = "missing.txt"

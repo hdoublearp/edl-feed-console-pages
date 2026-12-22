@@ -16,7 +16,10 @@ The console follows the system light or dark setting; the button at the right of
 | --- | --- | --- | --- |
 | Temporary IOC | `temporary.txt` | Chosen duration, 1 hour to 90 days | |
 | Permanent IOC | `permanent.txt` | Never | Removed only by editing the blob |
+| Perimeter | `perimeter.txt` | Never | A permanent inbound block at the perimeter, for hosts that should be reachable over VPN only; the firewall rule that uses the list decides what that means. The organization's own ranges are allowed here, as in Isolation. Needs a confirmation tick. |
 | Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, 1 hour to 90 days, or permanent | Choosing **Permanent** as the duration keeps the entry until someone removes it, and asks for a confirmation tick. The organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) are allowed here and in no other feed. Each request must tick Inbound, Outbound or both, and its entries go to the matching blob or blobs. Each blob is created on the first request that uses it. |
+
+The Isolation form also has an **Allow basic services** checkbox. Ticking it lists the same addresses in `appexception.txt` as well, with the same expiry, reason and requester; they leave that list when the entry expires or is removed. A firewall rule can use the list to keep chosen applications reachable for isolated hosts. The console does not know what that rule allows: the **?** beside the checkbox shows a help text that is a placeholder until you change it in the policy editor, on the **Options** tab.
 
 Every feed refuses entries that touch the never-block list in `docs/policy.json` (private, carrier-NAT, loopback and other special ranges, public DNS resolvers, and the organization's own ranges except in Isolation), and any range wider than /24 for IPv4 or /64 for IPv6.
 
@@ -73,7 +76,7 @@ Imported and ASN feeds are not checked against the widest-range limit, since pub
 
 The policy version in the header shows which version of the never-block policy is active. Once GitHub is connected, hovering it turns it into **Edit policy**; the same editor opens from **Edit policy** on the never-block card under **Blocking**. The editor is offered to everyone who is connected, because a save does not write anything by itself: it opens a pull request.
 
-The editor is a set of tables, edited in place like the IOC viewer: the never-block list, the limits, block durations, categories, sources, feed names, and earlier versions. There is no JSON to write. Every version is kept, and **Versions** loads an earlier one into the editor so it can be saved as the newest. Which feeds exist cannot be changed from the editor.
+The editor is a set of tables, edited in place like the IOC viewer: the never-block list, the limits, block durations, categories, sources, feed names, the name and help text of the **Allow basic services** checkbox (the **Options** tab), and earlier versions. There is no JSON to write. Every version is kept, and **Versions** loads an earlier one into the editor so it can be saved as the newest. Which feeds exist cannot be changed from the editor.
 
 **Save** does three things as you, with your token: it creates a branch named `edl-policy/...`, commits the next version of `docs/policy.json` to it, and opens a pull request. The `EDL policy change` workflow then checks the pull request and settles it without anyone having to look at it:
 
@@ -284,6 +287,8 @@ gh variable set EDL_BLOB_TEMP -R $REPO -b temporary.txt
 gh variable set EDL_BLOB_PERM -R $REPO -b permanent.txt
 gh variable set EDL_BLOB_ISOLATION_INBOUND -R $REPO -b isolationinbound.txt
 gh variable set EDL_BLOB_ISOLATION_OUTBOUND -R $REPO -b isolationoutbound.txt
+gh variable set EDL_BLOB_PERIMETER -R $REPO -b perimeter.txt
+gh variable set EDL_BLOB_ISOLATION_APPEXCEPTION -R $REPO -b appexception.txt
 ```
 
 For option A in step 6, add:

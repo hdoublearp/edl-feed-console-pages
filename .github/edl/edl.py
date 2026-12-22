@@ -403,9 +403,17 @@ def update_blob(store, container, name, fn, content_type, must_exist=False):
     raise SystemExit(f"Could not update {container}/{name}: too many concurrent writers.")
 
 
+FEED_BLOB_DEFAULTS = {"PERIMETER": "perimeter.txt", "ISOLATION_APPEXCEPTION": "appexception.txt"}
+
+
 def feed_location(feed_id, target=None):
     key = f"EDL_BLOB_{feed_id.upper()}" + (f"_{target.upper()}" if target else "")
-    return os.environ["EDL_CONTAINER"], os.environ[key]
+    # Feeds added after a deployment was set up have a default name, so an existing
+    # deployment works without a new setting. An unset or empty setting means the default.
+    name = os.environ.get(key) or FEED_BLOB_DEFAULTS.get(key[len("EDL_BLOB_"):])
+    if not name:
+        raise KeyError(key)
+    return os.environ["EDL_CONTAINER"], name
 
 
 def sync_targets(store, feed, ips):
@@ -645,8 +653,11 @@ def parse_request(body, policy):
     if (not isinstance(directions, list) or any(not isinstance(d, str) for d in directions)
             or any(d not in allowed for d in directions)):
         raise Rejected("edl:rejected", "Field `directions` names something this feed does not have.")
-    if allowed and not directions:
-        raise Rejected("edl:rejected", "Choose at least one of: " + ", ".join(t["label"] for t in feed["targets"]) + ".")
+    # Optional targets (Isolation: "Allow basic services") are extra lists the same entries
+    # can also go to; they never satisfy the "choose at least one" rule by themselves.
+    required = [t for t in feed.get("targets", []) if not t.get("optional")]
+    if required and not any(t["id"] in directions for t in required):
+        raise Rejected("edl:rejected", "Choose at least one of: " + ", ".join(t["label"] for t in required) + ".")
     return {
         "action": "add", "feed": feed, "ttl_hours": ttl, "values": values,
         "directions": [t for t in allowed if t in directions],
@@ -1306,7 +1317,7 @@ def outcome(res, what):
 def apply_source(store, policy, number, login, req):
     """Apply one change to the imported or ASN feeds, and fetch what it concerns."""
     op, data = req["op"], req["data"]
-    taken = {v for k, v in os.environ.items() if k.startswith("EDL_BLOB_")}
+    taken = {v for k, v in os.environ.items() if k.startswith("EDL_BLOB_")} | set(FEED_BLOB_DEFAULTS.values())
     try:
         what = change_sources(store, lambda cfg: src.apply(cfg, op, data, login, taken))
     except src.SourceError as e:
