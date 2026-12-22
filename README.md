@@ -220,6 +220,27 @@ az role assignment create --assignee-object-id $PRINCIPAL_ID --assignee-principa
 
 The role is granted on the two containers only, not the whole account. Storage Blob Data Contributor includes deleting blobs, which removing an imported or ASN feed needs. If you use a custom role instead, it must allow read, write and delete on blobs in the feed container.
 
+**Check the permission.** List what the identity holds:
+
+```bash
+az role assignment list --assignee-object-id $PRINCIPAL_ID --all --query "[].{role:roleDefinitionName, scope:scope}" -o table
+```
+
+There should be a `Storage Blob Data Contributor` row for each of the two containers. For a custom role, confirm it carries the delete action:
+
+```bash
+az role definition list --name "<role name>" --query "[0].permissions[0].dataActions" -o tsv
+```
+
+The list must include `Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete`, along with `read` and `write`.
+
+What goes wrong without it: adding entries, expiry, imports and ASN rebuilds all work, because they only read and write. Removing an imported feed or an AS number is the one action that deletes a blob. Without the delete action that run fails with `AuthorizationPermissionMismatch` from storage, the feed stays in the console's list, and its blob stays in the container.
+
+Two storage settings affect what a delete does:
+
+- **Blob soft delete.** If it is on for the account, a removed feed's blob is kept, hidden, for the retention period and can be restored. The firewall gets "not found" for it straight away either way. Nothing needs changing.
+- **An immutability policy or legal hold on the feed container** refuses deletes and overwrites whatever the role says. The console cannot work on such a container; use one without them.
+
 Imported feeds and ASN feeds are written to the feed container (`$CONTAINER`) under the names shown in the console. Their settings (`edl-sources.json`) and the stored feed sizes (`edl-metrics.json`) go next to the ledger, in `$LEDGER`. None of these needs creating beforehand.
 
 ### 6. Open a network path to storage
@@ -339,7 +360,7 @@ The scheduled workflow fetches imported lists and the registries' files from the
    gh run watch -R $REPO
    ```
 
-   With option A the log should show a perimeter rule being opened for the runner and removed again. A sign-in failure points to step 3, "lacks Storage Blob Data Contributor" to step 5, and "Cannot read perimeter rules" or a run that ends with storage still refusing the runner to step 6.
+   With option A the log should show a perimeter rule being opened for the runner and removed again. A sign-in failure points to step 3, "lacks Storage Blob Data Contributor" to step 5 (as does `AuthorizationPermissionMismatch` when removing an imported or ASN feed), and "Cannot read perimeter rules" or a run that ends with storage still refusing the runner to step 6.
 2. Open the console, select **Connect GitHub** and follow the prompts.
 3. Submit one test indicator to the Temporary IOC feed with a 1 hour duration. The console should report it applied within about a minute, `temporary.txt` should contain it, and the **IOC viewer** should list it.
 4. Remove it again in the IOC viewer, or let it expire.

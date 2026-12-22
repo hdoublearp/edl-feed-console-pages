@@ -17,7 +17,7 @@ If any entry in a request is malformed or protected, the whole request is refuse
 
 - Create an app registration (or user-assigned managed identity) for the workflow.
 - Add a federated credential: issuer `https://token.actions.githubusercontent.com`, subject `repo:YOUR-ORG/edl-console:environment:edl-feeds` (some organizations issue an ID-stamped subject, `repo:YOUR-ORG@<ORG_ID>/edl-console@<REPO_ID>:environment:edl-feeds`, and reject the plain form; if sign-in fails with a subject mismatch, copy the subject from the error), audience `api://AzureADTokenExchange`.
-- Grant it **Storage Blob Data Contributor** on the feed container (and the ledger container if separate). Nobody else needs write access. The role includes blob delete, which removing an imported or ASN feed uses.
+- Grant it **Storage Blob Data Contributor** on the feed container (and the ledger container if separate). Nobody else needs write access. The role includes blob delete, which removing an imported or ASN feed uses; a custom role must allow read, write and delete on blobs. Step 5 of the README's setup shows how to check what the identity holds and what a missing delete permission looks like.
 - The feed blobs do not have to exist. The workflow creates each missing one, empty, the first time it runs, and never replaces one that is there. Make sure the `EDL_BLOB_*` variables name the blobs the firewall reads: a mistyped name creates a new blob instead of failing.
 
 **GitHub repo**
