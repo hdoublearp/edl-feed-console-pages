@@ -17,11 +17,11 @@ The console follows the system light or dark setting; the button at the right of
 | Temporary IOC | `temporary.txt` | Chosen duration, 1 hour to 90 days | |
 | Permanent IOC | `permanent.txt` | Never | Removed only by editing the blob |
 | Perimeter | `perimeter.txt` | Never | A permanent inbound block at the perimeter, for hosts that should be reachable over VPN only; the firewall rule that uses the list decides what that means. The organization's own ranges are allowed here, as in Isolation. Needs a confirmation tick. |
-| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, 1 hour to 90 days, or permanent | Choosing **Permanent** as the duration keeps the entry until someone removes it, and asks for a confirmation tick. The organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) are allowed here and in no other feed. Each request must tick Inbound, Outbound or both, and its entries go to the matching blob or blobs. Each blob is created on the first request that uses it. |
+| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, 1 hour to 90 days, or permanent | Choosing **Permanent** as the duration keeps the entry until someone removes it, and asks for a confirmation tick. The organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) are allowed here and in Perimeter, and in no other feed. Each request must tick Inbound, Outbound or both, and its entries go to the matching blob or blobs. Each blob is created on the first request that uses it. |
 
 The Isolation form also has an **Allow basic services** checkbox. Ticking it lists the same addresses in `appexception.txt` as well, with the same expiry, reason and requester; they leave that list when the entry expires or is removed. A firewall rule can use the list to keep chosen applications reachable for isolated hosts. The console does not know what that rule allows: the **?** beside the checkbox shows a help text that is a placeholder until you change it in the policy editor, on the **Options** tab.
 
-Every feed refuses entries that touch the never-block list in `docs/policy.json` (private, carrier-NAT, loopback and other special ranges, public DNS resolvers, and the organization's own ranges except in Isolation), and any range wider than /24 for IPv4 or /64 for IPv6.
+Every feed refuses entries that touch the never-block list in `docs/policy.json` (private, carrier-NAT, loopback and other special ranges, public DNS resolvers, and the organization's own ranges except in Isolation and Perimeter), and any range wider than /24 for IPv4 or /64 for IPv6.
 
 ## Connecting GitHub
 
