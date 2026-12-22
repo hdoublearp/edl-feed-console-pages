@@ -3,6 +3,7 @@
   "perm": { "min_permission": "write" },
   "perimeter": { "min_permission": "write" },
   "isolation": { "min_permission": "write" },
+  "override": { "min_permission": "write" },
   "purge": { "min_permission": "write" },
   "sources": { "min_permission": "write" }
 }

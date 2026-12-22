@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as d:
     (store / "temp.txt").write_text("198.51.100.7\n45.9.148.3/32  # old\n")
     (store / "perm.txt").write_text("")
     access = tmp / "access.json"
-    ACCESS = {"temp": {"min_permission": "write"}, "perm": {"min_permission": "admin"}, "perimeter": {"min_permission": "write"},
+    ACCESS = {"temp": {"min_permission": "write"}, "perm": {"min_permission": "admin"}, "perimeter": {"min_permission": "write"}, "override": {"min_permission": "write"},
               "isolation": {"min_permission": "write"}, "purge": {"min_permission": "write"}}
     access.write_text(json.dumps(ACCESS))
     edl.ACCESS_PATH = access
@@ -213,6 +213,30 @@ with tempfile.TemporaryDirectory() as d:
     edl.cmd_prune(policy)
     check("expiry clears both lists",
           blob("isolationinbound.txt") == "198.18.4.20\n" and blob("isolationoutbound.txt") == "198.19.7.9\n")
+
+    # One-time policy override: private ranges into Isolation, only when the request asks for it.
+    ovr = {**iso, "entries": ["10.20.30.40", "45.155.99.1"]}
+    check("private address refused on isolation without the override", run("check", tmp, "alice", ovr) == "proceed=false")
+    check("and accepted with it", run("check", tmp, "alice", {**ovr, "override": True}) == "proceed=true")
+    check("override refused where the policy offers none",
+          run("check", tmp, "alice", {**base, "override": True, "entries": ["10.20.30.40"]}) == "proceed=false")
+    check("override does not reach other never-block ranges",
+          run("check", tmp, "alice", {**iso, "override": True, "entries": ["8.8.8.8"]}) == "proceed=false")
+    check("override refused when no entry needs it",
+          run("check", tmp, "alice", {**iso, "override": True, "entries": ["45.155.99.1"]}) == "proceed=false")
+    check("override must be true or false", run("check", tmp, "alice", {**ovr, "override": "yes"}) == "proceed=false")
+    edl.ACCESS_PATH.write_text(json.dumps({**ACCESS, "override": {"min_permission": "admin"}}))
+    check("the override has its own permission",
+          run("check", tmp, "alice", {**ovr, "override": True}) == "proceed=false"
+          and run("check", tmp, "carol", {**ovr, "override": True}, perm="admin") == "proceed=true"
+          and run("check", tmp, "alice", {**iso, "entries": ["45.155.99.1"]}) == "proceed=true")
+    edl.ACCESS_PATH.write_text(json.dumps(ACCESS))
+    run("apply", tmp, "alice", {**ovr, "override": True})
+    _led = {e["ip"]: e for e in json.loads(ledger_path.read_text())["entries"] if e["ip"] in ovr["entries"]}
+    check("the ledger marks only the entry that needed the override",
+          _led["10.20.30.40"].get("override") is True and "override" not in _led["45.155.99.1"] and "10.20.30.40" in blob("isolationinbound.txt"))
+    run("apply", tmp, "alice", None, body=edit("isolation", remove=ovr["entries"]))
+    check("an overridden entry is removed like any other", "10.20.30.40" not in blob("isolationinbound.txt"))
 
     # Perimeter: a permanent feed of its own, where the organization's ranges are allowed.
     # Isolation's optional list ("Allow basic services"): the same entries, same expiry, in appexception.txt.

@@ -9,9 +9,11 @@
     bad: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 2a8 8 0 0 1 6.3 12.9L7.1 5.7A8 8 0 0 1 12 4ZM5.7 7.1l11.2 11.2A8 8 0 0 1 5.7 7.1Z',
     dup: 'M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1Zm3 4H8a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16H8V7h11v14Z',
     caret: 'M7 10l5 5 5-5H7Z',
+    over: 'M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Zm-1 5h2v6h-2V7Zm0 8h2v2h-2v-2Z',
   };
 
   let policy = null;
+  let armedFor = null;      // the feed and entries the one-time override was ticked for
   let validator = null;
   let state = { accepted: [], rejected: 0, dup: 0 };
 
@@ -140,11 +142,31 @@
     let rejected = 0, dup = 0;
     const frag = document.createDocumentFragment();
 
+    // One-time policy override. It is offered only when the feed's policy names ranges that
+    // can be overridden and an entry is refused by one of them alone, and it disarms itself
+    // as soon as the entries or the feed are no longer the ones it was ticked for.
+    const feedId = $('feed').value;
+    const viaOverride = (t) => { const r = validator.validate(t, feedId, true); return r.ok && r.overridden ? r : null; };
+    const candidates = tokens.filter((t) => { const r = validator.validate(t, feedId); return !r.ok && r.code === 'protected' && viaOverride(t); });
+    const armKey = feedId + '|' + tokens.join(' ');
+    if (!candidates.length || armedFor !== armKey) { $('overrideBox').checked = false; armedFor = null; }
+    const armed = $('overrideBox').checked;
+    const overridden = [], overHits = new Set(), overLabels = new Set();
+
     tokens.forEach((t) => {
-      const r = validator.validate(t, $('feed').value);
+      let r = validator.validate(t, feedId);
       let kind, shown, msg;
+      if (!r.ok && r.code === 'protected') {
+        const o = viaOverride(t);
+        if (o && armed) r = o;
+        else if (o) { r = Object.assign({}, r, { message: r.message + ' · needs the override' }); overLabels.add(o.overriddenLabel); }
+      }
       if (!r.ok) { kind = 'bad'; shown = t; msg = r.message; rejected++; if (r.match) hits.add(r.match); }
       else if (seen.has(r.value)) { kind = 'dup'; shown = r.value; msg = 'Duplicate, sent once'; dup++; }
+      else if (r.overridden) {
+        seen.add(r.value); accepted.push(r.value); overridden.push(r.value); overHits.add(r.overridden); overLabels.add(r.overriddenLabel);
+        kind = 'over'; shown = r.value; msg = 'Policy override · ' + r.overriddenLabel;
+      }
       else { seen.add(r.value); accepted.push(r.value); kind = 'ok'; shown = r.value; msg = r.value.includes('/') ? 'Range' : 'Host'; }
       const li = el('li', 'result result--' + kind);
       li.append(icon(ICONS[kind]), el('span', 'result__ip', shown.slice(0, 80)), el('span', 'result__msg', msg));
@@ -152,9 +174,22 @@
     });
     list.appendChild(frag);
     // Light up the never-block entries that caused a rejection.
-    $('policy').querySelectorAll('.chip').forEach((c) => c.classList.toggle('chip--hit', hits.has(c.dataset.cidr)));
+    $('policy').querySelectorAll('.chip').forEach((c) => {
+      c.classList.toggle('chip--hit', hits.has(c.dataset.cidr));
+      c.classList.toggle('chip--armed', overHits.has(c.dataset.cidr));
+    });
+    const n = candidates.length;
+    $('overrideRow').hidden = n === 0;
+    $('overrideRow').classList.toggle('is-armed', armed);
+    $('overrideArmed').hidden = !armed;
+    $('reviewBtn').classList.toggle('is-override', armed);
+    if (n) {
+      $('overrideText').textContent = n + (n === 1 ? ' entry is' : ' entries are') + ' on the never-block list ('
+        + Array.from(overLabels).join(', ') + '). The policy lets this feed take ' + (n === 1 ? 'it' : 'them')
+        + ' for one request.' + (armed ? '' : ' Tick to allow ' + (n === 1 ? 'it' : 'them') + ' this once.');
+    }
 
-    state = { accepted, rejected, dup };
+    state = { accepted, rejected, dup, overridden };
     $('nOk').textContent = accepted.length;
     $('nBad').textContent = rejected;
     $('nDup').textContent = dup;
@@ -176,7 +211,7 @@
     const out = [];
     const reason = $('reason').value.trim();
     if (!state.accepted.length) out.push('Add at least one valid indicator');
-    if (state.rejected) out.push('Remove the rejected entries');
+    if (state.rejected) out.push($('overrideRow').hidden || $('overrideBox').checked ? 'Remove the rejected entries' : 'Remove the rejected entries, or tick the one-time override');
     if (state.accepted.length > policy.max_entries) out.push('At most ' + policy.max_entries + ' entries per request');
     if (!reason) out.push('Give a reason');
     if (reason.length > policy.max_reason_length) out.push('Reason is too long');
@@ -287,6 +322,7 @@
       reason: $('reason').value.trim(),
       entries: state.accepted,
     };
+    if ((state.overridden || []).length) req.override = true;
     const targets = feed.targets || [];
     if (targets.length) req.directions = chosenTargets();
     const targetLabels = targets.filter((t) => (req.directions || []).includes(t.id)).map((t) => t.label);
@@ -296,7 +332,8 @@
     const body = [
       policy.marker,
       '**Feed:** ' + feed.label + ' · **Duration:** ' + ttlLabel + ' · **Entries:** ' + n
-        + (targets.length ? ' · **Listed in:** ' + targetLabels.join(', ') : ''),
+        + (targets.length ? ' · **Listed in:** ' + targetLabels.join(', ') : '')
+        + (req.override ? ' · **Policy override:** ' + state.overridden.length : ''),
       '',
       '```json',
       JSON.stringify(req, null, 1),
@@ -304,7 +341,7 @@
       '',
       '_Submitted from the EDL Feed Console and processed automatically; edits after creation are ignored._',
     ].join('\n');
-    return { req, title, body, url: issueUrl(title, body), ttlLabel, feed, targetLabels };
+    return { req, title, body, url: issueUrl(title, body), ttlLabel, feed, targetLabels, overridden: (state.overridden || []).slice() };
   }
 
   let pending = null;
@@ -330,6 +367,10 @@
     const dl = $('summary');
     dl.textContent = '';
     rows.forEach(([k, v]) => dl.append(el('dt', null, k), el('dd', null, v)));
+    const ov = pending.overridden;
+    $('reviewOverride').hidden = ov.length === 0;
+    $('reviewOverride').textContent = ov.length ? 'Policy override: ' + ov.join(', ') + (ov.length === 1 ? ' is' : ' are')
+      + ' on the never-block list and will be added for this request only. The override is recorded with the request.' : '';
     $('preview').textContent = pending.req.entries.join('\n');
     $('reviewDialog').showModal();
   }
@@ -354,6 +395,8 @@
   function clearAll() {
     ['ips', 'reason', 'ticket'].forEach((id) => { $(id).value = ''; });
     $('permConfirm').checked = false;
+    $('overrideBox').checked = false;
+    armedFor = null;
     $('targetsRow').querySelectorAll('input').forEach((i) => { i.checked = false; });
     runValidation();
   }
@@ -389,10 +432,13 @@
   // Highlight protected ranges that the selected feed is allowed to contain.
   function markExempt(feed) {
     const exempt = new Set(feed.exempt || []);
+    const over = new Set(feed.override || []);
     document.querySelectorAll('#policy .chip').forEach((c) => {
       c.classList.toggle('chip--exempt', exempt.has(c.dataset.cidr));
+      c.classList.toggle('chip--over', over.has(c.dataset.cidr));
     });
     $('exemptNote').hidden = exempt.size === 0;
+    $('overrideNote').hidden = over.size === 0;
   }
 
   /* ---------- Policy panel ---------- */
@@ -734,6 +780,7 @@
     const err = d.errors.get(row) || {};
     const changed = o && !row.deleted && (row.ip.trim() !== o.ip || row.reason.trim() !== (o.reason || ''));
     tr.className = row.deleted ? 'is-deleted' : !o ? 'is-new' : changed ? 'is-changed' : '';
+    tr.classList.toggle('is-override', !!(o && o.override));
     const cells = tr.querySelectorAll('td.cell');
     cells[0].classList.toggle('is-invalid', Boolean(err.ip));
     cells[0].title = err.ip || '';
@@ -788,6 +835,7 @@
         renderViewer();
       });
       const last = el('td'); last.appendChild(del);
+      if (o && o.override) tr.title = 'Added with a one-time policy override';
       tr.append(el('td', 'num', String(i + 1)), input('ip', 'Indicator'), input('reason', 'Reason'),
         ...(targets.length ? [dirCell(o)] : []), expiry,
         el('td', null, o ? (o.added_by || (o.tracked ? '' : 'manual')) : (login || 'you')),
@@ -1423,8 +1471,9 @@
     { id: 'sources', label: 'Sources', key: 'sources', blank: () => ({ id: '', label: '' }), cols: idCols, note: 'The detection sources offered on the request form.' },
     { id: 'feeds', label: 'Feeds', key: 'feeds', fixed: true,
       cols: [{ f: 'id', h: 'Feed', ro: true }, { f: 'label', h: 'Name', c: 'cell--m' }, { f: 'hint', h: 'Description', c: 'cell--l' },
-        { f: 'exempt', h: 'Never-block ranges allowed in this feed', c: 'cell--m', list: true }],
-      note: 'Feeds can be renamed here. A range allowed in a feed must match a never-block row exactly; separate several with commas.' },
+        { f: 'exempt', h: 'Never-block ranges allowed in this feed', c: 'cell--m', list: true },
+        { f: 'override', h: 'Ranges one request may override', c: 'cell--m', list: true }],
+      note: 'Feeds can be renamed here. A range allowed in a feed, or one that a request may override there with the one-time override, must match a never-block row exactly; separate several with commas.' },
     { id: 'options', label: 'Options', fixed: true, dirtyKey: 'feeds',
       rows: (d) => d.feeds.reduce((out, f) => out.concat((f.targets || []).filter((t) => t.optional)), []),
       cols: [{ f: 'id', h: 'Option', ro: true }, { f: 'label', h: 'Checkbox name', c: 'cell--m' }, { f: 'help', h: 'Help text shown beside it', c: 'cell--l' }],
@@ -1567,6 +1616,7 @@
     const feeds = pe.orig.feeds.map((f) => Object.assign(copy(f), (old.feeds || []).filter((o) => o.id === f.id).map((o) => {
       const part = { label: o.label, hint: o.hint || '' };
       if (o.exempt) part.exempt = o.exempt;
+      part.override = o.override || [];
       // An optional list keeps its place; it takes the old name and help text.
       if (f.targets) part.targets = f.targets.map((t) => {
         const was = (o.targets || []).find((x) => x.id === t.id);
@@ -1714,6 +1764,10 @@
     $('feed').addEventListener('change', onFeedChange);
     $('ttl').addEventListener('change', onTtlChange);
     $('ips').addEventListener('input', runValidation);
+    $('overrideBox').addEventListener('change', () => {
+      armedFor = $('overrideBox').checked ? $('feed').value + '|' + EDLValidate.tokenize($('ips').value).join(' ') : null;
+      runValidation();
+    });
     $('reason').addEventListener('input', updateSubmit);
     $('permConfirm').addEventListener('change', updateSubmit);
     $('stripBtn').addEventListener('click', stripRejected);

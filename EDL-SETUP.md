@@ -57,11 +57,14 @@ If any entry in a request is malformed or protected, the whole request is refuse
   "perm": { "min_permission": "write" },
   "isolation": { "min_permission": "write" },
   "purge": { "min_permission": "write" },
-  "sources": { "min_permission": "write" }
+  "sources": { "min_permission": "write" },
+  "override": { "min_permission": "write" }
 }
 ```
 
 A request is applied only if GitHub reports the issue author's permission on this repository as at least `min_permission` (`read`, `write` or `admin`; triage counts as read, maintain as write). Access is therefore managed entirely through the repo's collaborators and teams. A feed with no `min_permission` is admin-only. `purge` controls who may use the console's **Purge stale** button, and `sources` who may change the imported and ASN feeds. Adding `"enabled": false` to an entry switches it off for everyone. The policy editor has no minimum here, because a save is a pull request: GitHub decides who can open one from a branch of this repository (write access), and the workflow merges only for an author with write access. `"policy": { "enabled": false }` switches the editor off; every policy pull request is then closed. The console reads this file to decide what to offer, and the workflow checks every request against it again.
+
+`override` is the one-time policy override: a request that uses it needs this permission as well as the feed's. Set it to `admin` to keep the override to repository admins, or add `"enabled": false` to switch it off for everyone.
 
 ## Network access to the storage account
 
@@ -144,6 +147,8 @@ Viewer edits arrive as an `edit` request carrying indicators to remove, rows to 
 Feeds are defined in `docs/policy.json`. Each has an `id`, whether it expires (`ttl`), and optionally `exempt`: protected ranges that do not apply to that feed. Isolation exempts the organization's own ranges (placeholders `198.18.0.0/16` and `198.19.0.0/16`) so internal hosts can be listed there; every other protection still applies to it. A new feed also needs an `EDL_BLOB_<ID>` variable, a line in both workflows' `env`, and an entry in `access.json`.
 
 A feed that expires can also carry `"permanent_option": true`, as Isolation does. Its duration list on the request form then ends with **Permanent**; such a request sends `ttl_hours: null`, needs the confirmation tick, and its entries have no expiry. Remove the key to take the choice away.
+
+A feed can list never-block ranges under `"override"`, as Isolation lists the private ranges. They stay protected, but a request that carries `"override": true` may contain entries inside them; each such entry is recorded in the ledger with `"override": true`. The list must name never-block rows exactly, cannot repeat a range the feed already exempts, and is edited in the policy editor. A request that asks for the override without needing it is refused.
 
 A target can be marked `"optional": true`, as Isolation's `appexception` is. It is then an extra checkbox on the request form rather than one of the required choices: ticking it lists the same entries in that target's blob too (`EDL_BLOB_ISOLATION_APPEXCEPTION`, `appexception.txt` when the variable is unset), with the same expiry, and it never satisfies the "tick at least one" rule by itself. Its `label` is the checkbox's name and its `help` the text shown beside it; both can be changed in the policy editor.
 

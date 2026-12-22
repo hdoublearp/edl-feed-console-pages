@@ -8,8 +8,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <title>EDL Feed Console</title>
 <!-- Bump ?v= on all four assets whenever any of them changes, so browsers never mix a new page with cached old files. -->
-<link rel="stylesheet" href="app.css?v=2026122201">
-<script src="theme.js?v=2026122201"></script>
+<link rel="stylesheet" href="app.css?v=2026122202">
+<script src="theme.js?v=2026122202"></script>
 </head>
 <body>
 <header class="appbar">
@@ -165,6 +165,15 @@
       <div class="targets__extra" id="targetsExtra"></div>
     </fieldset>
 
+    <div class="override" id="overrideRow" hidden>
+      <label class="check check--override">
+        <input type="checkbox" id="overrideBox">
+        <span class="check__box" aria-hidden="true"></span>
+        <span><strong>One-time policy override.</strong> <span id="overrideText"></span></span>
+      </label>
+      <p class="override__armed" id="overrideArmed" hidden>Override armed for this request only. It is recorded with your name and switches itself off when the entries change or the request is sent.</p>
+    </div>
+
     <label class="check" id="permConfirmRow" hidden>
       <input type="checkbox" id="permConfirm">
       <span class="check__box" aria-hidden="true"></span>
@@ -202,7 +211,7 @@
       <h2 class="card__title" id="polTitle">Never-block policy</h2>
       <span class="card__tools"><span class="muted" id="polMeta"></span><button class="btn btn--text btn--small" id="polEditBtn" type="button" hidden>Edit policy</button></span>
     </div>
-    <p class="helper">Anything that touches these ranges is refused here and again by the workflow before it reaches the feed. <span id="exemptNote" hidden>Ranges shown in green are allowed in the selected feed.</span></p>
+    <p class="helper">Anything that touches these ranges is refused here and again by the workflow before it reaches the feed. <span id="exemptNote" hidden>Ranges shown in green are allowed in the selected feed.</span> <span id="overrideNote" hidden>Ranges with a dashed amber outline can be overridden for one request in the selected feed.</span></p>
     <div class="policy" id="policy"></div>
   </section>
 
@@ -218,6 +227,7 @@
 <dialog class="dialog" id="reviewDialog" aria-labelledby="dlgTitle">
   <h2 class="dialog__title" id="dlgTitle">Review request</h2>
   <dl class="summary" id="summary"></dl>
+  <p class="override-note" id="reviewOverride" hidden></p>
   <pre class="preview" id="preview"></pre>
   <p class="helper" id="dlgHelp"></p>
   <div class="actions">
@@ -422,7 +432,7 @@
 
 <div class="snackbar" id="snackbar" role="status"></div>
 
-<script src="validate.js?v=2026122201"></script>
-<script src="app.js?v=2026122201"></script>
+<script src="validate.js?v=2026122202"></script>
+<script src="app.js?v=2026122202"></script>
 </body>
 </html>

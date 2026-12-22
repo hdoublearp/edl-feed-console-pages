@@ -98,6 +98,24 @@ with tempfile.TemporaryDirectory() as d:
           list(_t) == ["inbound", "outbound", "appexception"] and _t["inbound"]["label"] == "Inbound"
           and _t["appexception"] == {"id": "appexception", "label": "Keep basics", "optional": True, "help": "Web and DNS stay open."})
 
+    # The checker and the one-time override list.
+    def _with_override(ranges, exempt=None):
+        sent = json.loads(json.dumps(shipped))
+        for f in sent["feeds"]:
+            if f["id"] == "isolation":
+                f["override"] = ranges
+                if exempt is not None:
+                    f["exempt"] = exempt
+        try:
+            return {f["id"]: f.get("override") for f in edl.policy_edit.check(sent, shipped, edl.Policy)["feeds"]}
+        except edl.policy_edit.PolicyError as e:
+            return str(e)
+    check("policy: the override list is kept for every feed, even empty",
+          _with_override(["192.168.0.0/16"]) == {"temp": [], "perm": [], "perimeter": [], "isolation": ["192.168.0.0/16"]}
+          and _with_override([])["isolation"] == [])
+    check("policy: an overridable range must be on the never-block list", "not on the never-block list" in _with_override(["45.0.0.0/24"]))
+    check("policy: a range cannot be both allowed and overridable", "cannot also need an override" in _with_override(["10.0.0.0/8"], exempt=["10.0.0.0/8"]))
+
     # ---------------------------------------------------------------- policy editor
     # A save is a pull request from a branch in this repository that changes docs/policy.json
     # only. Here a commit is a directory under the repository directory, named like its branch.
